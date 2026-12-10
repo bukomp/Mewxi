@@ -17,9 +17,292 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
+use std::collections::HashSet;
 
 /// Lines consumed by one account block: 1 header + 4 gauges + 1 spacer.
 const ROWS_PER_ACCOUNT: u16 = 6;
+
+/// How the accounts panel at the top of view 1 is drawn. Cycled with `a`
+/// and persisted as `overview_accounts_panel` in `accounts.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountsPanel {
+    /// Full gauge block per account — still degrades to compact when the
+    /// terminal is too short for it.
+    #[default]
+    Full,
+    /// One summary line per account.
+    Compact,
+    /// No accounts panel; the sessions table gets the height.
+    Hidden,
+}
+
+impl AccountsPanel {
+    /// Full → compact → hidden → full.
+    pub fn cycled(self) -> Self {
+        match self {
+            AccountsPanel::Full => AccountsPanel::Compact,
+            AccountsPanel::Compact => AccountsPanel::Hidden,
+            AccountsPanel::Hidden => AccountsPanel::Full,
+        }
+    }
+
+    /// Config spelling, also used in the toast after a cycle.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountsPanel::Full => "full",
+            AccountsPanel::Compact => "compact",
+            AccountsPanel::Hidden => "hidden",
+        }
+    }
+
+    /// Parse the `overview_accounts_panel` config value; anything
+    /// unrecognised (or absent) falls back to `Full`.
+    pub fn from_config(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("compact") => AccountsPanel::Compact,
+            Some("hidden") => AccountsPanel::Hidden,
+            _ => AccountsPanel::Full,
+        }
+    }
+}
+
+/// Height of the accounts panel and whether it renders compact, for
+/// `n_accounts` accounts in a view of `area_height` rows. Height 0 means
+/// the panel is hidden. The panel is capped so the sessions table always
+/// keeps at least 5 rows; when the full 6-row-per-account blocks don't
+/// fit under that cap, `Full` falls back to one compact line per account
+/// so every account stays visible.
+pub(super) fn accounts_panel_layout(
+    mode: AccountsPanel,
+    n_accounts: usize,
+    area_height: u16,
+) -> (u16, bool) {
+    if mode == AccountsPanel::Hidden {
+        return (0, false);
+    }
+    let n = n_accounts as u16;
+    let full_want = ROWS_PER_ACCOUNT * n + 2; // +2 for borders
+    let max_for_accounts = area_height.saturating_sub(8);
+    let compact = mode == AccountsPanel::Compact || full_want > max_for_accounts;
+    let want = if compact { n + 2 } else { full_want };
+    (want.min(max_for_accounts).max(3), compact)
+}
+
+/// What the user has folded in view 1's sessions table. Keyed by stable
+/// identities — never row indexes — because the list reorders as sessions
+/// come and go.
+#[derive(Clone, Debug, Default)]
+pub struct Collapse {
+    /// `SessionRef::project` of every folded project group. Persisted as
+    /// `overview_collapsed_projects` in `accounts.toml`.
+    pub projects: HashSet<String>,
+    /// `(account, session id)` of sessions whose sub-agent rows are
+    /// folded. In-memory only: session ids don't outlive the session.
+    pub subagents: HashSet<(String, String)>,
+}
+
+impl Collapse {
+    fn subagents_folded(&self, s: &SessionRef) -> bool {
+        self.subagents
+            .iter()
+            .any(|(a, sid)| *a == s.account_name && *sid == s.session_id)
+    }
+}
+
+/// `[start, end)` of the project group holding row `i`: the maximal run
+/// of adjacent rows sharing `project` — the same rule the table uses to
+/// draw group headers.
+pub(super) fn group_bounds(sessions: &[&SessionRef], i: usize) -> (usize, usize) {
+    let project = &sessions[i].project;
+    let mut start = i;
+    while start > 0 && sessions[start - 1].project == *project {
+        start -= 1;
+    }
+    let mut end = i + 1;
+    while end < sessions.len() && sessions[end].project == *project {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// For every row of `sessions`, the index of the row that stands in for
+/// it on screen: itself when visible; the group's first row when its
+/// project group is folded (that index is drawn as the group's header);
+/// the parent session's row when it's a folded sub-agent. The visible
+/// rows are exactly those with `owner[i] == i`, and the values never
+/// decrease, so they double as the cursor's stopping points.
+pub(super) fn display_owner(sessions: &[&SessionRef], collapse: &Collapse) -> Vec<usize> {
+    let mut out = Vec::with_capacity(sessions.len());
+    let mut start = 0;
+    while start < sessions.len() {
+        let (_, end) = group_bounds(sessions, start);
+        if collapse.projects.contains(&sessions[start].project) {
+            out.extend(std::iter::repeat_n(start, end - start));
+        } else {
+            // Last session row seen in this group — sub-agent rows are
+            // glued directly beneath their parent (see regroup_sessions).
+            let mut parent: Option<usize> = None;
+            for (i, s) in sessions.iter().enumerate().take(end).skip(start) {
+                match &s.subagent {
+                    None => {
+                        parent = Some(i);
+                        out.push(i);
+                    }
+                    Some(tag) => {
+                        let folded_parent = parent.filter(|&p| {
+                            let ps = sessions[p];
+                            ps.account_name == s.account_name
+                                && ps.session_id == tag.parent_session_id
+                                && collapse.subagents_folded(ps)
+                        });
+                        out.push(folded_parent.unwrap_or(i));
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    out
+}
+
+/// The rows the cursor can land on, in display order (deduplicated
+/// [`display_owner`]).
+pub(super) fn nav_stops(owner: &[usize]) -> Vec<usize> {
+    let mut stops = owner.to_vec();
+    stops.dedup();
+    stops
+}
+
+/// Move the cursor `delta` stops from `current` (snapped onto the stop at
+/// or after it if it isn't one), wrapping around the ends when `wrap`,
+/// clamping otherwise.
+pub(super) fn step(stops: &[usize], current: usize, delta: isize, wrap: bool) -> usize {
+    if stops.is_empty() {
+        return current;
+    }
+    let len = stops.len() as isize;
+    let pos = match stops.binary_search(&current) {
+        Ok(p) => p,
+        Err(p) => p.min(stops.len() - 1),
+    } as isize;
+    let next = if wrap {
+        (pos + delta).rem_euclid(len)
+    } else {
+        (pos + delta).clamp(0, len - 1)
+    };
+    stops[next as usize]
+}
+
+/// True when row `sel` sits in a folded project group, i.e. the cursor is
+/// on that group's header rather than on a session.
+pub(super) fn on_folded_header(sessions: &[&SessionRef], collapse: &Collapse, sel: usize) -> bool {
+    sessions
+        .get(sel)
+        .is_some_and(|s| collapse.projects.contains(&s.project))
+}
+
+/// Index of the session row that owns sub-agent row `i` (the nearest
+/// session row above it with the matching id), if it's still listed.
+fn parent_of(sessions: &[&SessionRef], i: usize) -> Option<usize> {
+    let tag = sessions[i].subagent.as_ref()?;
+    (0..i).rev().find(|&p| {
+        let ps = sessions[p];
+        ps.subagent.is_none()
+            && ps.account_name == sessions[i].account_name
+            && ps.session_id == tag.parent_session_id
+    })
+}
+
+/// True when session row `i` has at least one sub-agent row beneath it.
+fn has_subagents(sessions: &[&SessionRef], i: usize) -> bool {
+    sessions
+        .get(i + 1)
+        .is_some_and(|n| n.subagent.is_some() && parent_of(sessions, i + 1) == Some(i))
+}
+
+/// Fold or unfold the project group of row `sel` (`Space`). Returns the
+/// new selection: the group's first row (its header) when folding.
+pub(super) fn toggle_group(sessions: &[&SessionRef], collapse: &mut Collapse, sel: usize) -> usize {
+    let Some(s) = sessions.get(sel) else {
+        return sel;
+    };
+    if !collapse.projects.remove(&s.project) {
+        collapse.projects.insert(s.project.clone());
+        return group_bounds(sessions, sel).0;
+    }
+    sel
+}
+
+/// Collapse one level at row `sel` (`←`): the selected session's (or
+/// sub-agent's parent's) sub-agent rows if they're showing, else the
+/// project group. Returns the new selection.
+pub(super) fn fold(sessions: &[&SessionRef], collapse: &mut Collapse, sel: usize) -> usize {
+    let Some(s) = sessions.get(sel) else {
+        return sel;
+    };
+    if collapse.projects.contains(&s.project) {
+        return sel;
+    }
+    let parent = if s.subagent.is_some() {
+        parent_of(sessions, sel)
+    } else if has_subagents(sessions, sel) {
+        Some(sel)
+    } else {
+        None
+    };
+    if let Some(p) = parent {
+        let ps = sessions[p];
+        if !collapse.subagents_folded(ps) {
+            collapse
+                .subagents
+                .insert((ps.account_name.clone(), ps.session_id.clone()));
+            return p;
+        }
+    }
+    collapse.projects.insert(s.project.clone());
+    group_bounds(sessions, sel).0
+}
+
+/// Expand one level at row `sel` (`→`): a folded group first, else the
+/// selected session's folded sub-agents. Selection stays put.
+pub(super) fn unfold(sessions: &[&SessionRef], collapse: &mut Collapse, sel: usize) -> usize {
+    let Some(s) = sessions.get(sel) else {
+        return sel;
+    };
+    if !collapse.projects.remove(&s.project) && s.subagent.is_none() {
+        collapse
+            .subagents
+            .retain(|(a, sid)| !(*a == s.account_name && *sid == s.session_id));
+    }
+    sel
+}
+
+/// Fold every listed project group, or — when they're all folded already —
+/// unfold everything (`C`). Returns the new selection.
+pub(super) fn toggle_all_groups(
+    sessions: &[&SessionRef],
+    collapse: &mut Collapse,
+    sel: usize,
+) -> usize {
+    let all_folded = sessions
+        .iter()
+        .all(|s| collapse.projects.contains(&s.project));
+    if all_folded {
+        // Clear outright so stale entries for long-gone projects don't
+        // pile up in the config either.
+        collapse.projects.clear();
+        sel
+    } else {
+        for s in sessions {
+            collapse.projects.insert(s.project.clone());
+        }
+        if sel < sessions.len() {
+            group_bounds(sessions, sel).0
+        } else {
+            sel
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -34,21 +317,10 @@ pub fn render(
     // the case where `Del kill` applies (any non-sub-agent session;
     // observed ones are signalled by pid).
     selected_driven: bool,
+    panel: AccountsPanel,
+    collapse: &Collapse,
 ) {
-    // Reserve enough rows for every account block, capped so the
-    // sessions table always gets at least 5 rows. On short terminals
-    // the full 5-row gauge blocks don't fit — fall back to one compact
-    // line per account so every account stays visible and the sessions
-    // table keeps its space.
-    let full_want = (ROWS_PER_ACCOUNT * accounts.len() as u16) + 2; // +2 for borders
-    let max_for_accounts = area.height.saturating_sub(8);
-    let compact = full_want > max_for_accounts;
-    let want = if compact {
-        accounts.len() as u16 + 2
-    } else {
-        full_want
-    };
-    let acct_height = want.min(max_for_accounts).max(3);
+    let (acct_height, compact) = accounts_panel_layout(panel, accounts.len(), area.height);
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -59,16 +331,23 @@ pub fn render(
         ])
         .split(area);
 
-    render_account_stack(f, rows[0], accounts, compact);
+    if acct_height > 0 {
+        render_account_stack(f, rows[0], accounts, compact);
+    }
     *sessions_rect = Some(rows[1]);
-    render_sessions_table(f, rows[1], sessions, selected, table_state);
+    render_sessions_table(f, rows[1], sessions, selected, table_state, collapse);
     // `Del kill` only when the selected row is killable (not a sub-agent) —
-    // `? help` always.
-    let mut hint = String::from("↑/↓ select · Enter open · n new");
+    // `? help` always. On a folded group header Enter expands instead.
+    let on_header = selected.is_some_and(|s| on_folded_header(sessions, collapse, s));
+    let mut hint = String::from(if on_header {
+        "↑/↓ select · Enter expand · n new"
+    } else {
+        "↑/↓ select · Enter open · n new"
+    });
     if selected_driven {
         hint.push_str(" · Del kill");
     }
-    hint.push_str(" · r refresh limits · ? help");
+    hint.push_str(" · ←/→ fold · a accounts · r refresh limits · ? help");
     render_footer(f, rows[2], "1", &hint, true);
 }
 
@@ -167,7 +446,8 @@ fn render_one_account_compact(f: &mut Frame, area: Rect, pa: &PerAccount) {
     if !live.is_some_and(|l| l.has_no_five_hour_window()) {
         spans.extend(pct_span(
             "5h",
-            live.and_then(|l| l.five_hour.as_ref()).map(|w| w.utilization),
+            live.and_then(|l| l.five_hour.as_ref())
+                .map(|w| w.utilization),
         ));
     }
     spans.extend(pct_span(
@@ -426,6 +706,7 @@ fn render_sessions_table(
     sessions: &[&SessionRef],
     selected: Option<usize>,
     table_state: &mut TableState,
+    collapse: &Collapse,
 ) {
     // Sub-agent rows are excluded from the session tallies — the title
     // and group headers keep counting sessions, exactly as before they
@@ -482,6 +763,8 @@ fn render_sessions_table(
     // pid ascending within each group — sort lives in flatten_sessions
     // so selection indexes match visible row order.
     let ordered: &[&SessionRef] = sessions;
+    // Which rows are folded away (owner != self) — see display_owner.
+    let owner = display_owner(ordered, collapse);
 
     let now = Utc::now();
     // Compute column count up front so header rows pad correctly.
@@ -572,16 +855,45 @@ fn render_sessions_table(
         }
         rows.push(Row::new(blank));
 
-        let header_line = Line::from(vec![
-            Span::styled(
-                format!("▾ {label}"),
-                Style::default()
-                    .fg(project_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        // A folded group shows only this header (▸ instead of ▾). It is
+        // a cursor stop of its own — selection index = the group's first
+        // row — so it renders in the selection colour when selected.
+        let folded = collapse.projects.contains(project);
+        let header_selected = folded && selected == Some(group_start);
+        let marker = if folded { "▸" } else { "▾" };
+        let label_style = if header_selected {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(project_color)
+                .add_modifier(Modifier::BOLD)
+        };
+        let mut header_spans = vec![
+            Span::styled(format!("{marker} {label}"), label_style),
             Span::raw(" ".repeat(label_pad + 2)),
             Span::styled(count_text, Style::default().fg(Color::DarkGray)),
-        ]);
+        ];
+        if folded {
+            let agents = group.iter().filter(|s| s.subagent.is_some()).count();
+            if agents > 0 {
+                header_spans.push(Span::styled(
+                    format!(" · {agents} agent{}", if agents == 1 { "" } else { "s" }),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            header_spans.push(Span::styled(
+                " · folded",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let header_line = Line::from(header_spans);
+        if header_selected {
+            selected_row = Some(rows.len());
+            // Pull the blank spacer above into view along with it.
+            selected_anchor = Some(rows.len().saturating_sub(1));
+        }
         project_headers.push((rows.len(), header_line.clone()));
         let mut header_cells: Vec<Cell> = Vec::with_capacity(col_count);
         header_cells.push(Cell::from(header_line));
@@ -590,7 +902,23 @@ fn render_sessions_table(
         }
         rows.push(Row::new(header_cells));
 
+        if folded {
+            group_start = group_end;
+            continue;
+        }
+
         for (offset, s) in group.iter().enumerate() {
+            let idx = group_start + offset;
+            // Sub-agent row folded under its parent session.
+            if owner[idx] != idx {
+                continue;
+            }
+            // Sub-agent rows folded beneath this session: they follow it
+            // directly, so count the run that points back at it.
+            let folded_agents = owner[idx + 1..group_end]
+                .iter()
+                .take_while(|&&o| o == idx)
+                .count();
             let age_secs = (now - s.state_since).num_seconds().max(0);
             let is_selected = selected == Some(group_start + offset);
             if is_selected {
@@ -681,10 +1009,21 @@ fn render_sessions_table(
             } else {
                 Style::default()
             };
-            let mut cells: Vec<Cell> = vec![
-                Cell::from(format!("  {arrow}{}", s.account_name)),
-                Cell::from(fmt_age(age_secs)),
-            ];
+            let account_cell = if folded_agents > 0 {
+                Cell::from(Line::from(vec![
+                    Span::raw(format!("  {arrow}{}", s.account_name)),
+                    Span::styled(
+                        format!(
+                            " ▸ {folded_agents} agent{}",
+                            if folded_agents == 1 { "" } else { "s" }
+                        ),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]))
+            } else {
+                Cell::from(format!("  {arrow}{}", s.account_name))
+            };
+            let mut cells: Vec<Cell> = vec![account_cell, Cell::from(fmt_age(age_secs))];
             if show_status {
                 let (lbl, color) = activity_display(&s.activity);
                 cells.push(Cell::from(Span::styled(lbl, Style::default().fg(color))));
@@ -1144,5 +1483,279 @@ fn fmt_age(secs: i64) -> String {
         format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
     } else {
         format!("{}d{}h", secs / 86400, (secs % 86400) / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        accounts_panel_layout, display_owner, fold, group_bounds, nav_stops, on_folded_header,
+        step, toggle_all_groups, toggle_group, unfold, AccountsPanel, Collapse,
+    };
+    use crate::tui::{SessionRef, SubAgentTag};
+
+    /// Minimal row — only the grouping / parent keys carry meaning.
+    fn row(project: &str, sid: &str, parent: Option<&str>) -> SessionRef {
+        SessionRef {
+            account_name: "acct".into(),
+            session_id: sid.into(),
+            pid: 1,
+            project: project.into(),
+            cwd: std::path::PathBuf::new(),
+            transcript_path: std::path::PathBuf::new(),
+            last_activity: chrono::Utc::now(),
+            state_since: chrono::Utc::now(),
+            model: String::new(),
+            active_model: String::new(),
+            tokens: 0,
+            totals: crate::stats::UsageTotals::default(),
+            current_context: None,
+            context_cap: None,
+            state: crate::live_session::SessionState::Active,
+            activity: crate::live_session::Activity::Waiting,
+            permission_mode: None,
+            effort: None,
+            killing: false,
+            subagent: parent.map(|p| SubAgentTag {
+                parent_session_id: p.into(),
+                agent_type: None,
+                description: String::new(),
+                workflow: None,
+                current_action: None,
+                narration: None,
+                status_label: None,
+                depth: 1,
+            }),
+            limit_5h_pct: None,
+            limit_wk_pct: None,
+            price: 0.0,
+            price_currency: None,
+        }
+    }
+
+    /// alpha: s1 (+a1, a2), s2 · beta: s3 (+a3) · gamma: s4
+    fn fixture() -> Vec<SessionRef> {
+        vec![
+            row("alpha", "s1", None),       // 0
+            row("alpha", "a1", Some("s1")), // 1
+            row("alpha", "a2", Some("s1")), // 2
+            row("alpha", "s2", None),       // 3
+            row("beta", "s3", None),        // 4
+            row("beta", "a3", Some("s3")),  // 5
+            row("gamma", "s4", None),       // 6
+        ]
+    }
+
+    fn refs(v: &[SessionRef]) -> Vec<&SessionRef> {
+        v.iter().collect()
+    }
+
+    fn folded_projects(names: &[&str]) -> Collapse {
+        Collapse {
+            projects: names.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn panel_cycles_full_compact_hidden() {
+        let p = AccountsPanel::Full;
+        assert_eq!(p.cycled(), AccountsPanel::Compact);
+        assert_eq!(p.cycled().cycled(), AccountsPanel::Hidden);
+        assert_eq!(p.cycled().cycled().cycled(), AccountsPanel::Full);
+    }
+
+    #[test]
+    fn panel_config_round_trips_and_defaults_to_full() {
+        for p in [
+            AccountsPanel::Full,
+            AccountsPanel::Compact,
+            AccountsPanel::Hidden,
+        ] {
+            assert_eq!(AccountsPanel::from_config(Some(p.as_str())), p);
+        }
+        assert_eq!(
+            AccountsPanel::from_config(Some(" Hidden ")),
+            AccountsPanel::Hidden
+        );
+        assert_eq!(
+            AccountsPanel::from_config(Some("bogus")),
+            AccountsPanel::Full
+        );
+        assert_eq!(AccountsPanel::from_config(None), AccountsPanel::Full);
+    }
+
+    #[test]
+    fn panel_layout_full_fits_on_tall_terminal() {
+        // 2 accounts × 6 + 2 borders = 14 ≤ 60 - 8.
+        assert_eq!(
+            accounts_panel_layout(AccountsPanel::Full, 2, 60),
+            (14, false)
+        );
+    }
+
+    #[test]
+    fn panel_layout_full_degrades_to_compact_when_short() {
+        // 14 > 20 - 8 = 12 → compact: 2 lines + 2 borders.
+        assert_eq!(accounts_panel_layout(AccountsPanel::Full, 2, 20), (4, true));
+    }
+
+    #[test]
+    fn panel_layout_compact_and_hidden_are_honoured() {
+        assert_eq!(
+            accounts_panel_layout(AccountsPanel::Compact, 2, 60),
+            (4, true)
+        );
+        assert_eq!(
+            accounts_panel_layout(AccountsPanel::Hidden, 2, 60),
+            (0, false)
+        );
+    }
+
+    #[test]
+    fn group_bounds_spans_adjacent_rows_of_one_project() {
+        let v = fixture();
+        let s = refs(&v);
+        assert_eq!(group_bounds(&s, 0), (0, 4));
+        assert_eq!(group_bounds(&s, 2), (0, 4));
+        assert_eq!(group_bounds(&s, 5), (4, 6));
+        assert_eq!(group_bounds(&s, 6), (6, 7));
+    }
+
+    #[test]
+    fn nothing_folded_every_row_is_its_own_stop() {
+        let v = fixture();
+        let s = refs(&v);
+        let owner = display_owner(&s, &Collapse::default());
+        assert_eq!(owner, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(nav_stops(&owner), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn folded_group_collapses_to_its_first_row() {
+        let v = fixture();
+        let s = refs(&v);
+        let owner = display_owner(&s, &folded_projects(&["alpha"]));
+        assert_eq!(owner, vec![0, 0, 0, 0, 4, 5, 6]);
+        assert_eq!(nav_stops(&owner), vec![0, 4, 5, 6]);
+    }
+
+    #[test]
+    fn folded_subagents_map_to_their_parent() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        c.subagents.insert(("acct".into(), "s1".into()));
+        let owner = display_owner(&s, &c);
+        assert_eq!(owner, vec![0, 0, 0, 3, 4, 5, 6]);
+        assert_eq!(nav_stops(&owner), vec![0, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn subagent_fold_is_keyed_by_account_too() {
+        let mut v = fixture();
+        v[0].account_name = "other".into();
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        c.subagents.insert(("acct".into(), "s1".into()));
+        // The sub-agents belong to acct/s1, but the session row above
+        // them is other/s1 — nothing folds.
+        assert_eq!(display_owner(&s, &c), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn orphan_subagents_stay_visible() {
+        let v = vec![row("alpha", "s1", None), row("alpha", "a9", Some("gone"))];
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        c.subagents.insert(("acct".into(), "s1".into()));
+        assert_eq!(display_owner(&s, &c), vec![0, 1]);
+    }
+
+    #[test]
+    fn step_moves_between_stops_clamping_or_wrapping() {
+        let stops = [0, 4, 5, 6];
+        assert_eq!(step(&stops, 0, 1, false), 4);
+        assert_eq!(step(&stops, 4, -1, false), 0);
+        assert_eq!(step(&stops, 0, -1, false), 0);
+        assert_eq!(step(&stops, 6, 1, false), 6);
+        assert_eq!(step(&stops, 6, 1, true), 0);
+        assert_eq!(step(&stops, 0, -1, true), 6);
+        // Off a stop (stale index): snaps to the next stop first.
+        assert_eq!(step(&stops, 2, 0, false), 4);
+        assert_eq!(step(&stops, 99, 0, false), 6);
+        assert_eq!(step(&[], 3, 1, true), 3);
+    }
+
+    #[test]
+    fn toggle_group_moves_selection_to_header_and_back() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        let sel = toggle_group(&s, &mut c, 3);
+        assert_eq!(sel, 0, "folding parks the cursor on the group header");
+        assert!(on_folded_header(&s, &c, sel));
+        let sel = toggle_group(&s, &mut c, sel);
+        assert_eq!(sel, 0);
+        assert!(c.projects.is_empty());
+        assert!(!on_folded_header(&s, &c, sel));
+    }
+
+    #[test]
+    fn fold_collapses_subagents_before_the_group() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        // On a sub-agent: folds its parent's agents, cursor to parent.
+        assert_eq!(fold(&s, &mut c, 2), 0);
+        assert!(c.subagents.contains(&("acct".into(), "s1".into())));
+        assert!(c.projects.is_empty());
+        // Again on the parent: agents already folded → fold the group.
+        assert_eq!(fold(&s, &mut c, 0), 0);
+        assert!(c.projects.contains("alpha"));
+        // On the folded header: nothing further to fold.
+        assert_eq!(fold(&s, &mut c, 0), 0);
+    }
+
+    #[test]
+    fn fold_on_session_without_agents_folds_group() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = Collapse::default();
+        assert_eq!(fold(&s, &mut c, 3), 0);
+        assert!(c.projects.contains("alpha"));
+        assert!(c.subagents.is_empty());
+    }
+
+    #[test]
+    fn unfold_expands_group_then_subagents() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = folded_projects(&["alpha"]);
+        c.subagents.insert(("acct".into(), "s1".into()));
+        assert_eq!(unfold(&s, &mut c, 0), 0);
+        assert!(c.projects.is_empty());
+        assert!(
+            !c.subagents.is_empty(),
+            "one level at a time: agents stay folded"
+        );
+        assert_eq!(unfold(&s, &mut c, 0), 0);
+        assert!(c.subagents.is_empty());
+    }
+
+    #[test]
+    fn toggle_all_folds_everything_then_clears() {
+        let v = fixture();
+        let s = refs(&v);
+        let mut c = folded_projects(&["beta", "long-gone"]);
+        let sel = toggle_all_groups(&s, &mut c, 5);
+        assert_eq!(sel, 4, "cursor lands on its own group's header");
+        for p in ["alpha", "beta", "gamma"] {
+            assert!(c.projects.contains(p));
+        }
+        assert_eq!(nav_stops(&display_owner(&s, &c)), vec![0, 4, 6]);
+        let sel = toggle_all_groups(&s, &mut c, sel);
+        assert_eq!(sel, 4);
+        assert!(c.projects.is_empty(), "stale entries are dropped too");
     }
 }

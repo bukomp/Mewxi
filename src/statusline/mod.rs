@@ -365,6 +365,8 @@ mod tests {
             default_new_session_dir: None,
             defocus_input_after_send: true,
             default_view: None,
+            overview_accounts_panel: None,
+            overview_collapsed_projects: vec![],
             update_channel: None,
             update_check: true,
             update_interval: None,

@@ -398,6 +398,14 @@ struct AccountsConfig {
     /// is incomplete — the setup view wins then.
     #[serde(default)]
     default_view: Option<String>,
+    /// How view 1's accounts panel is drawn: `"full"` (default),
+    /// `"compact"` or `"hidden"`. Cycled with `a` in the TUI.
+    #[serde(default)]
+    overview_accounts_panel: Option<String>,
+    /// Project names whose groups are folded in view 1's sessions table.
+    /// Toggled with `Space` / `←` / `→` / `C` in the TUI.
+    #[serde(default)]
+    overview_collapsed_projects: Vec<String>,
     /// Self-update channel: `"release"` (tagged versions, the default)
     /// or `"dev"` (follow origin's main branch). Interpreted by
     /// [`crate::update::UpdateChannel::from_config`].
@@ -510,6 +518,11 @@ pub struct AccountsView {
     /// Raw `default_view` value from `accounts.toml`; parsed by the
     /// TUI's `ViewMode::from_config`. `None` = overview.
     pub default_view: Option<String>,
+    /// Raw `overview_accounts_panel` value; parsed by the TUI's
+    /// `view_all::AccountsPanel::from_config`. `None` = full.
+    pub overview_accounts_panel: Option<String>,
+    /// Folded project groups in view 1 (`overview_collapsed_projects`).
+    pub overview_collapsed_projects: Vec<String>,
     /// Raw `update_channel` value from `accounts.toml`; parsed by
     /// [`crate::update::UpdateChannel::from_config`]. `None` = release.
     pub update_channel: Option<String>,
@@ -651,6 +664,8 @@ pub fn load_accounts() -> Result<AccountsView> {
     let mut default_new_session_dir: Option<PathBuf> = None;
     let mut defocus_input_after_send: bool = true;
     let mut default_view: Option<String> = None;
+    let mut overview_accounts_panel: Option<String> = None;
+    let mut overview_collapsed_projects: Vec<String> = Vec::new();
     let mut update_channel: Option<String> = None;
     let mut update_check: bool = true;
     let mut update_interval: Option<String> = None;
@@ -693,6 +708,8 @@ pub fn load_accounts() -> Result<AccountsView> {
                 defocus_input_after_send = v;
             }
             default_view = cfg.default_view;
+            overview_accounts_panel = cfg.overview_accounts_panel;
+            overview_collapsed_projects = cfg.overview_collapsed_projects;
             update_channel = cfg.update_channel;
             if let Some(v) = cfg.update_check {
                 update_check = v;
@@ -782,6 +799,8 @@ pub fn load_accounts() -> Result<AccountsView> {
         default_new_session_dir,
         defocus_input_after_send,
         default_view,
+        overview_accounts_panel,
+        overview_collapsed_projects,
         update_channel,
         update_check,
         update_interval,
@@ -1214,6 +1233,40 @@ pub fn set_default_view(view: &str) -> Result<()> {
         );
     })?;
     log_toml_write(&format!("default view {view}"));
+    Ok(())
+}
+
+/// Persist how view 1's accounts panel is drawn
+/// (`"full"` / `"compact"` / `"hidden"`).
+pub fn set_overview_accounts_panel(mode: &str) -> Result<()> {
+    edit_config_table(|t| {
+        t.insert(
+            "overview_accounts_panel".to_string(),
+            toml::Value::String(mode.to_string()),
+        );
+    })?;
+    log_toml_write(&format!("overview accounts panel {mode}"));
+    Ok(())
+}
+
+/// Persist the folded project groups of view 1's sessions table. Written
+/// sorted so the file doesn't churn; an empty list removes the key.
+pub fn set_overview_collapsed_projects(projects: &[String]) -> Result<()> {
+    let mut sorted: Vec<String> = projects.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    edit_config_table(|t| {
+        if sorted.is_empty() {
+            t.remove("overview_collapsed_projects");
+        } else {
+            let arr: Vec<toml::Value> = sorted.iter().cloned().map(toml::Value::String).collect();
+            t.insert(
+                "overview_collapsed_projects".to_string(),
+                toml::Value::Array(arr),
+            );
+        }
+    })?;
+    log_toml_write(&format!("{} overview projects folded", sorted.len()));
     Ok(())
 }
 
