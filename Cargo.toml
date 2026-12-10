@@ -1,6 +1,6 @@
 [package]
 name = "mewxi"
-version = "1.8.1"
+version = "1.8.2"
 edition = "2021"
 description = "MCP server + TUI for real-time coding-agent usage stats"
 license = "MIT OR Apache-2.0"
