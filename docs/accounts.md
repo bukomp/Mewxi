@@ -22,6 +22,12 @@ default_account = "work"
 # or "config" — the view's number key ("1"–"4") works too.
 default_view = "overview"
 
+# Overview layout, written by the TUI as you toggle it: the accounts
+# panel mode ("full" — the default, "compact", or "hidden"; key `a`)
+# and the folded project groups of the sessions table (Space/←/→/C).
+overview_accounts_panel = "compact"
+overview_collapsed_projects = ["old-experiment"]
+
 # Live /usage polling. Raise these if the endpoint rate-limits you
 # (429s in the TUI / statusline). Both are floored at 10s; the
 # statusline picks up edits immediately, a running TUI on restart.

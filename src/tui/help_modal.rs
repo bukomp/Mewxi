@@ -110,6 +110,17 @@ pub fn sections_for(ctx: &HelpCtx) -> Vec<HelpSection> {
                     entries,
                 });
             }
+            let mut layout = Vec::new();
+            if ctx.has_sessions {
+                layout.push(("Space".into(), "fold / unfold project group".into()));
+                layout.push(("← / →".into(), "fold / unfold (agents, then group)".into()));
+                layout.push(("C".into(), "fold / unfold all groups".into()));
+            }
+            layout.push(("a".into(), "accounts panel: full / compact / hidden".into()));
+            sections.push(HelpSection {
+                title: "Layout".into(),
+                entries: layout,
+            });
         }
         ViewKind::SessionDetail => {
             // Common nav — available whenever a session view is showing,
@@ -525,6 +536,24 @@ mod tests {
         let keys = all_keys(&ctx);
         assert!(keys.iter().any(|k| k == "Enter"));
         assert!(keys.iter().any(|k| k == "↑/↓"));
+    }
+
+    #[test]
+    fn all_sessions_advertises_fold_keys_only_with_sessions() {
+        let mut ctx = HelpCtx {
+            view: ViewKind::AllSessions,
+            has_sessions: false,
+            selected_driven: false,
+            session: None,
+        };
+        let keys = all_keys(&ctx);
+        assert!(keys.iter().any(|k| k == "a"), "panel toggle always works");
+        assert!(!keys.iter().any(|k| k == "Space"));
+        ctx.has_sessions = true;
+        let keys = all_keys(&ctx);
+        for required in ["Space", "← / →", "C", "a"] {
+            assert!(keys.iter().any(|k| k == required), "missing `{required}`");
+        }
     }
 
     #[test]

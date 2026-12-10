@@ -40,6 +40,32 @@ just explains that kill is mewxi-only, and `m` nudges you to drive the
 session (`n`) first. mewxi never sends input to or tears down a process
 it didn't spawn.
 
+## Folding the Overview (1)
+
+Hide the parts of the Overview you don't need:
+
+- `a` — cycle the accounts panel: **full** gauges → **compact** (one
+  line per account) → **hidden** (the sessions table gets the whole
+  height) → full. "Full" still drops to compact by itself when the
+  terminal is too short for the gauge blocks.
+- `Space` — fold / unfold the project group of the selected row. A
+  folded group shows only its header, marked `▸` instead of `▾`, with
+  its `x/y active` count (plus how many sub-agents it holds). The
+  cursor lands on that header; `↑ ↓` / `Tab` step over folded groups
+  header to header, and `Enter` (or `Space` / `→`) on a header unfolds it.
+- `←` — fold one level: the selected session's sub-agent rows (or, on a
+  sub-agent row, its siblings — the cursor moves to the parent), and
+  once those are folded, the whole project group. A session with folded
+  sub-agents shows `▸ N agents` next to its account name.
+- `→` — unfold one level: a folded group first, then the selected
+  session's sub-agents.
+- `C` — fold every group; when all are folded already, unfold them all.
+
+The panel mode and the folded project groups are saved to
+`accounts.toml` (`overview_accounts_panel`, `overview_collapsed_projects`)
+and restored on the next start. Folded sub-agents are kept only until
+mewxi exits — their session ids don't outlive the session.
+
 ## Creating & driving sessions (beta)
 
 The TUI can also **start** Claude Code sessions and drive them — spawn
@@ -206,9 +232,10 @@ When a session delegates work with the Agent/Task tool, each sub-agent it
 is **currently running** shows up as a dimmed, indented `↳` child row
 beneath its session — labelled with the agent type and task, plus the
 sub-agent's own model and live activity (it often runs a different model
-than the main agent). The rows are display-only: `↑ ↓` still steps
-session-to-session, and a sub-agent disappears once its delegation
-returns. Detection lives in `src/subagents.rs`.
+than the main agent). `↑ ↓` steps onto these rows too and `Enter` opens
+the agent's own transcript; `←` folds them under their session (see
+[Folding the Overview](#folding-the-overview-1)). A sub-agent disappears
+once its delegation returns. Detection lives in `src/subagents.rs`.
 
 Each row also shows **price**, prefixed with the account's currency
 symbol (`€`, `$`, `£`, …): `0.00` (dimmed) unless some of the row's

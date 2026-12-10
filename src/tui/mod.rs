@@ -1379,6 +1379,16 @@ fn run_loop<B: ratatui::backend::Backend>(
         .clone()
         .unwrap_or_else(|| "y2k".to_string());
     let mut default_view_pref = view_setup::DefaultView::from_config(view.default_view.as_deref());
+    // View 1 folding: accounts-panel mode (`a`) and folded project groups /
+    // sub-agent rows (`Space` / `←` / `→` / `C`). The panel mode and the
+    // folded projects persist in accounts.toml; sub-agent folds are keyed
+    // by session id and live only as long as this process.
+    let mut all_panel =
+        view_all::AccountsPanel::from_config(view.overview_accounts_panel.as_deref());
+    let mut all_collapse = view_all::Collapse {
+        projects: view.overview_collapsed_projects.iter().cloned().collect(),
+        ..Default::default()
+    };
     let mut driver_status: Option<(String, Instant)> = None;
     // View-agnostic toast notifications, drawn over the whole frame after the
     // active view renders so feedback shows in every view (unlike
@@ -1567,6 +1577,24 @@ fn run_loop<B: ratatui::backend::Backend>(
             selected_account = visible_accounts.len() - 1;
         }
 
+        // View 1's folded rows: `v1_owner[i]` is the row that stands in
+        // for row `i` on screen, `v1_stops` the rows the cursor can land
+        // on. In view 1 the selection is snapped onto its stand-in so it
+        // never rests on a folded-away row — a row inside a folded group
+        // becomes that group's header (its first index), a folded
+        // sub-agent its parent session. Other views keep the raw index.
+        let v1_owner = view_all::display_owner(&visible_sessions, &all_collapse);
+        let v1_stops = view_all::nav_stops(&v1_owner);
+        if mode == ViewMode::AllSessions {
+            if let Some(&o) = v1_owner.get(selected_session) {
+                selected_session = o;
+            }
+        }
+        // True when view 1's cursor is on a folded group's header rather
+        // than a session — Enter expands it and Del has nothing to kill.
+        let v1_on_header = mode == ViewMode::AllSessions
+            && view_all::on_folded_header(&visible_sessions, &all_collapse, selected_session);
+
         // Re-resolve selected_session from the pinned identity so a
         // re-sort of visible_sessions (e.g. another session's activity
         // bumped it to the top) doesn't make the detail view jump.
@@ -1606,9 +1634,10 @@ fn run_loop<B: ratatui::backend::Backend>(
         // Whether view 1's selected row can be killed (any session with its
         // own process, driven or observed; not a sub-agent) — decides if
         // the `Del kill` footer chip shows.
-        let selected_v1_driven = visible_sessions
-            .get(selected_session)
-            .is_some_and(|s| s.subagent.is_none());
+        let selected_v1_driven = !v1_on_header
+            && visible_sessions
+                .get(selected_session)
+                .is_some_and(|s| s.subagent.is_none());
 
         let raw_error =
             live_usage::most_recent_error().map(|(acct, msg)| format!("[{acct}] {msg}"));
@@ -2127,6 +2156,8 @@ fn run_loop<B: ratatui::backend::Backend>(
                 live_error,
                 driver_pane.as_mut(),
                 pending_pane.as_ref(),
+                all_panel,
+                &all_collapse,
             );
             // Terminal overlay (claude's PTY screen) renders before the
             // mewxi modals so an open modal still wins, but after the
@@ -2401,6 +2432,7 @@ fn run_loop<B: ratatui::backend::Backend>(
                         sessions.len(),
                         view_setup::items(setup_snapshot.as_ref()).len(),
                         &mut pinned_session,
+                        &v1_stops,
                     );
                 }
                 // Drag-select inside the chat-log pane. Only fires in
@@ -3525,9 +3557,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                         // falls through naturally.
                         if matches!(k.code, KeyCode::Tab) {
                             match mode {
-                                ViewMode::AllSessions
-                                | ViewMode::SessionDetail
-                                | ViewMode::Mewxi => {
+                                ViewMode::AllSessions => {
+                                    selected_session =
+                                        view_all::step(&v1_stops, selected_session, -1, true);
+                                    last_session_select = Instant::now();
+                                }
+                                ViewMode::SessionDetail | ViewMode::Mewxi => {
                                     if !sessions.is_empty() {
                                         selected_session = (selected_session + sessions.len() - 1)
                                             % sessions.len();
@@ -3558,6 +3593,53 @@ fn run_loop<B: ratatui::backend::Backend>(
                         }
                     }
                     match k.code {
+                        // View 1 folding. `a` cycles the accounts panel;
+                        // Space / ← / → / C fold the sessions table.
+                        KeyCode::Char('a') if mode == ViewMode::AllSessions => {
+                            all_panel = all_panel.cycled();
+                            match accounts::set_overview_accounts_panel(all_panel.as_str()) {
+                                Ok(()) => toasts
+                                    .success(format!("accounts panel: {}", all_panel.as_str())),
+                                Err(e) => toasts.error(format!(
+                                    "accounts panel: {} (not saved: {e})",
+                                    all_panel.as_str()
+                                )),
+                            }
+                        }
+                        KeyCode::Char(' ')
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Char('C')
+                            if mode == ViewMode::AllSessions && !visible_sessions.is_empty() =>
+                        {
+                            let before = all_collapse.projects.clone();
+                            selected_session = match k.code {
+                                KeyCode::Char(' ') => view_all::toggle_group(
+                                    &visible_sessions,
+                                    &mut all_collapse,
+                                    selected_session,
+                                ),
+                                KeyCode::Left => view_all::fold(
+                                    &visible_sessions,
+                                    &mut all_collapse,
+                                    selected_session,
+                                ),
+                                KeyCode::Right => view_all::unfold(
+                                    &visible_sessions,
+                                    &mut all_collapse,
+                                    selected_session,
+                                ),
+                                _ => view_all::toggle_all_groups(
+                                    &visible_sessions,
+                                    &mut all_collapse,
+                                    selected_session,
+                                ),
+                            };
+                            last_session_select = Instant::now();
+                            if all_collapse.projects != before {
+                                save_collapsed_projects(&all_collapse, &mut toasts);
+                            }
+                        }
                         KeyCode::Char('q') => {
                             for (_, cmd_tx) in &live_pollers {
                                 let _ = cmd_tx.send(LiveCmd::Stop);
@@ -3575,9 +3657,7 @@ fn run_loop<B: ratatui::backend::Backend>(
                                 ViewMode::Setup => help_modal::ViewKind::Setup,
                                 ViewMode::Mewxi => help_modal::ViewKind::Mewxi,
                             };
-                            let selected_driven = visible_sessions
-                                .get(selected_session)
-                                .is_some_and(|s| s.subagent.is_none());
+                            let selected_driven = selected_v1_driven;
                             let session = if mode == ViewMode::SessionDetail {
                                 pinned_session.as_ref().map(|k| help_modal::SessionFlags {
                                     driven: drivers.contains_key(k),
@@ -3871,7 +3951,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                             log_scroll = log_scroll.saturating_sub(5);
                         }
                         KeyCode::Tab => match mode {
-                            ViewMode::AllSessions | ViewMode::SessionDetail | ViewMode::Mewxi => {
+                            ViewMode::AllSessions => {
+                                selected_session =
+                                    view_all::step(&v1_stops, selected_session, 1, true);
+                                last_session_select = Instant::now();
+                            }
+                            ViewMode::SessionDetail | ViewMode::Mewxi => {
                                 if !sessions.is_empty() {
                                     selected_session = (selected_session + 1) % sessions.len();
                                     last_session_select = Instant::now();
@@ -3901,7 +3986,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                             // to claude's PTY). This arm only sees the
                             // observe-only case, so prev-session cycle
                             // is the right behaviour.
-                            ViewMode::AllSessions | ViewMode::SessionDetail | ViewMode::Mewxi => {
+                            ViewMode::AllSessions => {
+                                selected_session =
+                                    view_all::step(&v1_stops, selected_session, -1, true);
+                                last_session_select = Instant::now();
+                            }
+                            ViewMode::SessionDetail | ViewMode::Mewxi => {
                                 if !sessions.is_empty() {
                                     selected_session =
                                         (selected_session + sessions.len() - 1) % sessions.len();
@@ -3928,7 +4018,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                             }
                         },
                         KeyCode::Down => match mode {
-                            ViewMode::AllSessions | ViewMode::SessionDetail | ViewMode::Mewxi => {
+                            ViewMode::AllSessions => {
+                                selected_session =
+                                    view_all::step(&v1_stops, selected_session, 1, false);
+                                last_session_select = Instant::now();
+                            }
+                            ViewMode::SessionDetail | ViewMode::Mewxi => {
                                 if !sessions.is_empty() {
                                     selected_session =
                                         (selected_session + 1).min(sessions.len() - 1);
@@ -3955,7 +4050,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                             }
                         },
                         KeyCode::Up => match mode {
-                            ViewMode::AllSessions | ViewMode::SessionDetail | ViewMode::Mewxi => {
+                            ViewMode::AllSessions => {
+                                selected_session =
+                                    view_all::step(&v1_stops, selected_session, -1, false);
+                                last_session_select = Instant::now();
+                            }
+                            ViewMode::SessionDetail | ViewMode::Mewxi => {
                                 if selected_session > 0 {
                                     selected_session -= 1;
                                     last_session_select = Instant::now();
@@ -3975,7 +4075,17 @@ fn run_loop<B: ratatui::backend::Backend>(
                             }
                         },
                         KeyCode::Enter => {
-                            if matches!(mode, ViewMode::AllSessions | ViewMode::Mewxi)
+                            if v1_on_header {
+                                // A folded group's header has no session
+                                // to open — Enter unfolds it instead.
+                                selected_session = view_all::unfold(
+                                    &visible_sessions,
+                                    &mut all_collapse,
+                                    selected_session,
+                                );
+                                last_session_select = Instant::now();
+                                save_collapsed_projects(&all_collapse, &mut toasts);
+                            } else if matches!(mode, ViewMode::AllSessions | ViewMode::Mewxi)
                                 && !sessions.is_empty()
                             {
                                 mode = ViewMode::SessionDetail;
@@ -4476,6 +4586,12 @@ fn run_loop<B: ratatui::backend::Backend>(
                                 _ => None,
                             };
                             match target {
+                                Some(_) if v1_on_header => {
+                                    driver_status = Some((
+                                        "group is folded — expand it (→) to pick a session".into(),
+                                        Instant::now(),
+                                    ));
+                                }
                                 // A sub-agent has no process of its own —
                                 // its `pid` mirrors the parent's, so the
                                 // kill would take down the whole session.
@@ -4573,6 +4689,15 @@ fn extract_chat_selection_text(
     out
 }
 
+/// Persist view 1's folded project groups, surfacing a failure as a toast
+/// (the fold itself still applies for this session).
+fn save_collapsed_projects(collapse: &view_all::Collapse, toasts: &mut toast::Toasts) {
+    let projects: Vec<String> = collapse.projects.iter().cloned().collect();
+    if let Err(e) = accounts::set_overview_collapsed_projects(&projects) {
+        toasts.error(format!("folded groups not saved: {e}"));
+    }
+}
+
 fn short_sid(sid: &str) -> String {
     sid.chars().take(8).collect()
 }
@@ -4606,6 +4731,8 @@ fn handle_scroll(
     sessions_len: usize,
     setup_len: usize,
     pinned_session: &mut Option<(String, String)>,
+    // View 1's cursor stops (folded rows skipped) — see view_all::nav_stops.
+    v1_stops: &[usize],
 ) {
     match mode {
         ViewMode::SessionDetail => {
@@ -4637,7 +4764,10 @@ fn handle_scroll(
         }
         ViewMode::AllSessions | ViewMode::Mewxi => {
             if hit(sessions_rect, col, row) && sessions_len > 0 {
-                if dir < 0 {
+                if mode == ViewMode::AllSessions {
+                    *selected_session =
+                        view_all::step(v1_stops, *selected_session, dir as isize, false);
+                } else if dir < 0 {
                     *selected_session = selected_session.saturating_sub(1);
                 } else {
                     *selected_session = (*selected_session + 1).min(sessions_len - 1);
@@ -4759,6 +4889,8 @@ fn render(
     live_error: Option<&str>,
     driver: Option<&mut view_session::DriverPane<'_>>,
     pending: Option<&view_session::PendingPane>,
+    all_panel: view_all::AccountsPanel,
+    all_collapse: &view_all::Collapse,
 ) {
     let area = f.area();
     let needs_setup = setup.is_some_and(|s| !s.fully_ok());
@@ -4807,6 +4939,8 @@ fn render(
             sessions_rect,
             all_table_state,
             selected_v1_driven,
+            all_panel,
+            all_collapse,
         ),
         ViewMode::SessionDetail => view_session::render(
             f,
