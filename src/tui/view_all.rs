@@ -370,8 +370,17 @@ fn render_account_stack(f: &mut Frame, area: Rect, accounts: &[&PerAccount], com
         return;
     }
 
+    if compact {
+        let rows: Vec<CompactAccount> = accounts
+            .iter()
+            .map(|pa| CompactAccount::from_account(pa))
+            .collect();
+        render_compact_accounts(f, inner, &rows);
+        return;
+    }
+
     // Vertically split the inner area into one slice per account.
-    let rows_per = if compact { 1 } else { ROWS_PER_ACCOUNT };
+    let rows_per = ROWS_PER_ACCOUNT;
     let constraints: Vec<Constraint> = accounts
         .iter()
         .map(|_| Constraint::Length(rows_per))
@@ -385,87 +394,221 @@ fn render_account_stack(f: &mut Frame, area: Rect, accounts: &[&PerAccount], com
         if i >= chunks.len() || chunks[i].height == 0 {
             break;
         }
-        if compact {
-            render_one_account_compact(f, chunks[i], pa);
-        } else {
-            render_one_account(f, chunks[i], pa);
+        render_one_account(f, chunks[i], pa);
+    }
+}
+
+/// Limit slots of the compact accounts row, in display order. A slot is
+/// laid out only when at least one account has that limit.
+const COMPACT_SLOTS: [&str; 4] = ["5h", "wk", "fb", "ex"];
+/// Mini-bar widths tried, widest first, before bars are dropped.
+const COMPACT_BAR_WIDTHS: [usize; 3] = [10, 6, 4];
+/// Blank cells before each limit slot.
+const COMPACT_GAP: usize = 3;
+
+/// One account's compact-row data, pulled out of [`PerAccount`].
+struct CompactAccount {
+    name: String,
+    /// Sessions currently active (not idle).
+    active: usize,
+    /// Staleness marker and its color; `None` while the limits are fresh.
+    marker: Option<(String, Color)>,
+    /// Utilization per [`COMPACT_SLOTS`] entry; `None` when the account
+    /// doesn't have that limit.
+    pcts: [Option<f64>; 4],
+}
+
+impl CompactAccount {
+    fn from_account(pa: &PerAccount) -> Self {
+        let live = pa.live.as_ref();
+        let marker = match live {
+            None => Some(("no data".to_string(), Color::DarkGray)),
+            Some(lu) => match freshness(lu) {
+                Freshness::Fresh => None,
+                Freshness::Aging => Some((fmt_cache_age(lu.age_seconds()), Color::Yellow)),
+                Freshness::Stale => Some((fmt_cache_age(lu.age_seconds()), Color::Red)),
+            },
+        };
+        CompactAccount {
+            name: pa.account.name.clone(),
+            active: pa
+                .live_sessions
+                .iter()
+                .filter(|s| s.state == SessionState::Active)
+                .count(),
+            marker,
+            pcts: [
+                live.and_then(|l| l.five_hour.as_ref())
+                    .map(|w| w.utilization),
+                live.and_then(|l| l.seven_day.as_ref())
+                    .map(|w| w.utilization),
+                live.and_then(|l| l.fable_limit()).map(|w| w.percent),
+                live.and_then(|l| l.extra_usage.as_ref())
+                    .filter(|e| e.is_enabled)
+                    .and_then(|e| e.utilization),
+            ],
         }
     }
 }
 
-/// Single-line account summary used when the terminal is too short for
-/// the full gauge block: name · live · age · $ followed by the three
-/// utilizations inline, colored like the gauges they replace.
-fn render_one_account_compact(f: &mut Frame, area: Rect, pa: &PerAccount) {
-    let active_count = pa
-        .live_sessions
-        .iter()
-        .filter(|s| s.state == SessionState::Active)
-        .count();
-    let live_color = if active_count == 0 {
-        Color::DarkGray
-    } else {
-        Color::Green
-    };
-    let live = pa.live.as_ref();
-    let pct_span = |label: &'static str, pct: Option<f64>| -> Vec<Span<'static>> {
-        let mut v = vec![Span::styled(
-            format!("  {label} "),
-            Style::default().fg(Color::Cyan),
-        )];
-        match pct {
-            Some(p) => v.push(Span::styled(
-                format!("{p:>5.1}%"),
-                Style::default()
-                    .fg(gauge_color(p))
-                    .add_modifier(Modifier::BOLD),
-            )),
-            None => v.push(Span::styled("  n/a ", Style::default().fg(Color::DarkGray))),
+/// Column widths shared by every compact row so names, live dots,
+/// markers and limit slots line up across accounts.
+#[derive(Debug, PartialEq, Eq)]
+struct CompactColumns {
+    /// Longest account name.
+    name: usize,
+    /// Digits of the largest active count.
+    count: usize,
+    /// Longest staleness marker; 0 when every account is fresh.
+    marker: usize,
+}
+
+impl CompactColumns {
+    fn of(rows: &[CompactAccount]) -> Self {
+        CompactColumns {
+            name: rows
+                .iter()
+                .map(|r| r.name.chars().count())
+                .max()
+                .unwrap_or(0),
+            count: rows
+                .iter()
+                .map(|r| r.active.to_string().len())
+                .max()
+                .unwrap_or(1),
+            marker: rows
+                .iter()
+                .filter_map(|r| r.marker.as_ref())
+                .map(|(m, _)| m.chars().count())
+                .max()
+                .unwrap_or(0),
         }
-        v
+    }
+
+    /// Cells before the first limit slot: `name ● N  marker`.
+    fn prefix_width(&self) -> usize {
+        let marker = if self.marker > 0 { 2 + self.marker } else { 0 };
+        self.name + 1 + 2 + self.count + marker
+    }
+}
+
+/// Which limit slots the compact rows show, and how wide their bars are.
+#[derive(Debug, PartialEq, Eq)]
+struct CompactLayout {
+    /// Mini-bar cells per slot; 0 shows `label pct%` only.
+    bar: usize,
+    /// Per [`COMPACT_SLOTS`] entry: is the slot laid out.
+    slots: [bool; 4],
+}
+
+/// Cells of one limit slot: `wk ▰▰▰▱▱▱ 41%`, or `wk 41%` without a bar.
+fn compact_slot_width(bar: usize) -> usize {
+    let bar = if bar == 0 { 0 } else { bar + 1 };
+    2 + 1 + bar + 4
+}
+
+/// Fit the compact row into `width` cells. `present` marks the slots at
+/// least one account has. Bars shrink first (10 → 6 → 4), then go away,
+/// then slots are dropped lowest priority first: ex, fb, wk, 5h. Every
+/// shown slot is whole, so nothing is ever clipped mid-token.
+fn compact_layout(prefix_width: usize, present: [bool; 4], width: usize) -> CompactLayout {
+    let fits = |slots: &[bool; 4], bar: usize| {
+        let n = slots.iter().filter(|s| **s).count();
+        prefix_width + n * (COMPACT_GAP + compact_slot_width(bar)) <= width
     };
+    for bar in COMPACT_BAR_WIDTHS.into_iter().chain([0]) {
+        if fits(&present, bar) {
+            return CompactLayout {
+                bar,
+                slots: present,
+            };
+        }
+    }
+    let mut slots = present;
+    for i in [3, 2, 1, 0] {
+        slots[i] = false;
+        if fits(&slots, 0) {
+            break;
+        }
+    }
+    CompactLayout { bar: 0, slots }
+}
+
+/// One compact account line: `name ● N  [marker]   5h ▰▰▱▱ 41%   wk …`.
+fn compact_line(
+    row: &CompactAccount,
+    cols: &CompactColumns,
+    layout: &CompactLayout,
+) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
     let mut spans = vec![
         Span::styled(
-            format!("{:8}", format!("[{}]", pa.account.name)),
+            format!("{:<w$} ", row.name, w = cols.name),
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("{:>3} live", active_count),
-            Style::default().fg(live_color),
-        ),
-        Span::raw(" · "),
-        cache_age_span(live),
-        Span::raw("  "),
-        Span::styled(
-            format!("${:>9.2}", pa.agg.all.cost_usd),
-            Style::default().fg(Color::Green),
-        ),
+        if row.active > 0 {
+            Span::styled(
+                format!("● {:<w$}", row.active, w = cols.count),
+                Style::default().fg(Color::Green),
+            )
+        } else {
+            Span::styled(format!("○ {:w$}", "", w = cols.count), dim)
+        },
     ];
-    if !live.is_some_and(|l| l.has_no_five_hour_window()) {
-        spans.extend(pct_span(
-            "5h",
-            live.and_then(|l| l.five_hour.as_ref())
-                .map(|w| w.utilization),
+    if cols.marker > 0 {
+        let (text, color) = row
+            .marker
+            .clone()
+            .unwrap_or_else(|| (String::new(), Color::DarkGray));
+        spans.push(Span::styled(
+            format!("  {text:<w$}", w = cols.marker),
+            Style::default().fg(color),
         ));
     }
-    spans.extend(pct_span(
-        "wk",
-        live.and_then(|l| l.seven_day.as_ref())
-            .map(|w| w.utilization),
-    ));
-    spans.extend(pct_span(
-        "ex",
-        live.and_then(|l| l.extra_usage.as_ref())
-            .filter(|e| e.is_enabled)
-            .and_then(|e| e.utilization),
-    ));
-    spans.extend(pct_span(
-        "fb",
-        live.and_then(|l| l.fable_limit()).map(|w| w.percent),
-    ));
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    for (i, label) in COMPACT_SLOTS.iter().enumerate() {
+        if !layout.slots[i] {
+            continue;
+        }
+        spans.push(Span::raw(" ".repeat(COMPACT_GAP)));
+        let Some(p) = row.pcts[i] else {
+            spans.push(Span::raw(" ".repeat(compact_slot_width(layout.bar))));
+            continue;
+        };
+        let color = gauge_color(p);
+        spans.push(Span::styled(
+            format!("{label} "),
+            Style::default().fg(Color::Cyan),
+        ));
+        if layout.bar > 0 {
+            let filled = ((p / 100.0).clamp(0.0, 1.0) * layout.bar as f64).round() as usize;
+            spans.push(Span::styled("▰".repeat(filled), Style::default().fg(color)));
+            spans.push(Span::styled("▱".repeat(layout.bar - filled) + " ", dim));
+        }
+        spans.push(Span::styled(
+            format!("{:>3}%", p.round().clamp(0.0, 999.0) as i64),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// One calm line per account — used for the compact panel and when the
+/// terminal is too short for the full gauge blocks. Columns are computed
+/// across all accounts so they line up; see [`compact_layout`].
+fn render_compact_accounts(f: &mut Frame, area: Rect, rows: &[CompactAccount]) {
+    let cols = CompactColumns::of(rows);
+    let mut present = [false; 4];
+    for (i, slot) in present.iter_mut().enumerate() {
+        *slot = rows.iter().any(|r| r.pcts[i].is_some());
+    }
+    let layout = compact_layout(cols.prefix_width(), present, area.width as usize);
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|r| compact_line(r, &cols, &layout))
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_one_account(f: &mut Frame, area: Rect, pa: &PerAccount) {
@@ -604,26 +747,49 @@ fn cache_age_span(live: Option<&LiveUsage>) -> Span<'static> {
         // Pad so absent values don't collapse the column.
         return Span::raw(" ".repeat(CACHE_AGE_WIDTH));
     };
-    let age = lu.age_seconds();
-    let refresh = refresh_interval().as_secs() as i64;
-    let color = if lu.is_stale() {
-        Color::Red
-    } else if age > 2 * refresh {
-        Color::Yellow
-    } else {
-        Color::DarkGray
+    let color = match freshness(lu) {
+        Freshness::Stale => Color::Red,
+        Freshness::Aging => Color::Yellow,
+        Freshness::Fresh => Color::DarkGray,
     };
-    let raw = if age < 60 {
+    let raw = fmt_cache_age(lu.age_seconds());
+    Span::styled(
+        format!("{raw:>CACHE_AGE_WIDTH$}"),
+        Style::default().fg(color),
+    )
+}
+
+/// How current an account's cached limits are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Freshness {
+    /// Within two refresh intervals — the routine case.
+    Fresh,
+    /// Older than two refresh intervals but not yet [`LiveUsage::is_stale`].
+    Aging,
+    /// [`LiveUsage::is_stale`]: a fetch has likely failed.
+    Stale,
+}
+
+fn freshness(lu: &LiveUsage) -> Freshness {
+    let refresh = refresh_interval().as_secs() as i64;
+    if lu.is_stale() {
+        Freshness::Stale
+    } else if lu.age_seconds() > 2 * refresh {
+        Freshness::Aging
+    } else {
+        Freshness::Fresh
+    }
+}
+
+/// `42s ago` / `3m ago` / `5h ago`.
+fn fmt_cache_age(age: i64) -> String {
+    if age < 60 {
         format!("{age}s ago")
     } else if age < 3600 {
         format!("{}m ago", age / 60)
     } else {
         format!("{}h ago", age / 3600)
-    };
-    Span::styled(
-        format!("{raw:>CACHE_AGE_WIDTH$}"),
-        Style::default().fg(color),
-    )
+    }
 }
 
 /// Lay out a single gauge row as:
@@ -1610,6 +1776,265 @@ mod tests {
             accounts_panel_layout(AccountsPanel::Hidden, 2, 60),
             (0, false)
         );
+    }
+
+    mod compact {
+        use super::super::{
+            compact_layout, render_account_stack, render_compact_accounts, CompactAccount,
+            CompactColumns, CompactLayout,
+        };
+        use crate::live_usage::WindowUsage;
+        use crate::live_usage::{ExtraUsage, LimitEntry, LimitModel, LimitScope, LiveUsage};
+        use crate::tui::PerAccount;
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+        use ratatui::Terminal;
+
+        fn window(pct: f64) -> Option<WindowUsage> {
+            Some(WindowUsage {
+                utilization: pct,
+                resets_at: None,
+            })
+        }
+
+        fn fable(pct: f64) -> LimitEntry {
+            LimitEntry {
+                kind: "weekly_scoped".into(),
+                percent: pct,
+                resets_at: None,
+                is_active: true,
+                scope: Some(LimitScope {
+                    model: Some(LimitModel {
+                        display_name: Some("Fable".into()),
+                    }),
+                }),
+            }
+        }
+
+        fn live(age_secs: i64) -> LiveUsage {
+            LiveUsage {
+                five_hour: None,
+                seven_day: None,
+                extra_usage: None,
+                limits: Vec::new(),
+                fetched_at: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
+                cache_schema_version: 2,
+            }
+        }
+
+        fn account(name: &str, live: Option<LiveUsage>) -> PerAccount {
+            PerAccount {
+                account: crate::accounts::Account {
+                    name: name.into(),
+                    dir: std::path::PathBuf::new(),
+                    token_source: Default::default(),
+                },
+                agg: Default::default(),
+                live,
+                live_sessions: Vec::new(),
+                price_by_session: Default::default(),
+            }
+        }
+
+        /// The two accounts from the bug report: `priv` has weekly +
+        /// fable and extra usage switched off, `work` has 5h + weekly.
+        fn report_rows() -> Vec<CompactAccount> {
+            vec![
+                CompactAccount {
+                    name: "priv".into(),
+                    active: 1,
+                    marker: None,
+                    pcts: [None, Some(41.0), Some(78.0), None],
+                },
+                CompactAccount {
+                    name: "work".into(),
+                    active: 0,
+                    marker: None,
+                    pcts: [Some(0.0), Some(35.0), None, None],
+                },
+            ]
+        }
+
+        fn draw(width: u16, rows: &[CompactAccount]) -> Vec<String> {
+            let mut t = Terminal::new(TestBackend::new(width, rows.len() as u16)).unwrap();
+            t.draw(|f| render_compact_accounts(f, f.area(), rows))
+                .unwrap();
+            buffer_lines(&t)
+        }
+
+        fn buffer_lines(t: &Terminal<TestBackend>) -> Vec<String> {
+            let buf = t.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        /// Char column of `needle` in `line`, or `None`.
+        fn col(line: &str, needle: &str) -> Option<usize> {
+            line.find(needle).map(|b| line[..b].chars().count())
+        }
+
+        #[test]
+        fn layout_shrinks_bars_then_drops_them_then_drops_slots() {
+            let all = [true; 4];
+            // prefix 10; four slots of gap 3 + (bar + 8).
+            assert_eq!(compact_layout(10, all, 200).bar, 10);
+            assert_eq!(
+                compact_layout(10, all, 10 + 4 * 21),
+                CompactLayout {
+                    bar: 10,
+                    slots: all
+                }
+            );
+            assert_eq!(compact_layout(10, all, 10 + 4 * 21 - 1).bar, 6);
+            assert_eq!(compact_layout(10, all, 10 + 4 * 17 - 1).bar, 4);
+            assert_eq!(
+                compact_layout(10, all, 10 + 4 * 15 - 1),
+                CompactLayout { bar: 0, slots: all }
+            );
+            // Bars gone; next ex is dropped, then fb.
+            assert_eq!(
+                compact_layout(10, all, 10 + 4 * 10 - 1),
+                CompactLayout {
+                    bar: 0,
+                    slots: [true, true, true, false]
+                }
+            );
+            assert_eq!(
+                compact_layout(10, all, 10 + 3 * 10 - 1),
+                CompactLayout {
+                    bar: 0,
+                    slots: [true, true, false, false]
+                }
+            );
+            assert_eq!(compact_layout(10, all, 5).slots, [false; 4]);
+        }
+
+        #[test]
+        fn absent_slots_are_never_laid_out() {
+            let l = compact_layout(10, [false, true, true, false], 200);
+            assert_eq!(
+                l,
+                CompactLayout {
+                    bar: 10,
+                    slots: [false, true, true, false]
+                }
+            );
+        }
+
+        #[test]
+        fn slots_line_up_across_accounts_with_different_limits() {
+            let lines = draw(83, &report_rows());
+            let (p, w) = (&lines[0], &lines[1]);
+            // The weekly slot sits in the same column on both rows even
+            // though only `work` has a 5h window.
+            assert_eq!(col(p, "wk "), col(w, "wk "));
+            assert_eq!(col(p, "41%"), col(w, "35%"));
+            // `priv` gets blank space in the 5h slot, `work` in fb.
+            assert!(!p.contains("5h") && !p.contains("n/a"));
+            assert!(col(w, "5h ").unwrap() < col(w, "wk ").unwrap());
+            assert!(!w.contains("fb") && !w.contains("n/a"));
+            // Live dot, no brackets, no dollars.
+            assert!(p.starts_with("priv ● 1"));
+            assert!(w.starts_with("work ○"));
+            assert!(!p.contains('$') && !p.contains('['));
+        }
+
+        #[test]
+        fn no_token_is_clipped_at_any_width() {
+            let rows = vec![
+                CompactAccount {
+                    name: "personal".into(),
+                    active: 12,
+                    marker: Some(("12m ago".into(), Color::Yellow)),
+                    pcts: [Some(5.0), Some(41.0), Some(78.0), Some(100.0)],
+                },
+                CompactAccount {
+                    name: "w".into(),
+                    active: 0,
+                    marker: None,
+                    pcts: [None, Some(35.0), None, Some(2.0)],
+                },
+            ];
+            for width in 20..=110u16 {
+                for line in draw(width, &rows) {
+                    let line = line.trim_end();
+                    let labels = ["5h ", "wk ", "fb ", "ex "]
+                        .iter()
+                        .filter(|l| line.contains(*l))
+                        .count();
+                    let pcts = line.matches('%').count();
+                    assert_eq!(labels, pcts, "width {width}: {line:?}");
+                    assert!(
+                        pcts == 0 || line.ends_with('%'),
+                        "width {width}: clipped {line:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn stale_marker_only_when_not_fresh() {
+            let mut fresh = live(0);
+            fresh.seven_day = window(20.0);
+            let mut stale = live(30 * 86_400);
+            stale.seven_day = window(20.0);
+            assert!(
+                CompactAccount::from_account(&account("a", Some(fresh.clone())))
+                    .marker
+                    .is_none()
+            );
+            let (text, color) = CompactAccount::from_account(&account("b", Some(stale)))
+                .marker
+                .unwrap();
+            assert_eq!((text.as_str(), color), ("720h ago", Color::Red));
+            let (text, _) = CompactAccount::from_account(&account("c", None))
+                .marker
+                .unwrap();
+            assert_eq!(text, "no data");
+
+            // All fresh: no age anywhere and no column reserved for one.
+            let rows = vec![CompactAccount::from_account(&account("a", Some(fresh)))];
+            assert_eq!(CompactColumns::of(&rows).marker, 0);
+            assert!(!draw(80, &rows)[0].contains("ago"));
+        }
+
+        #[test]
+        fn limits_come_from_live_usage_in_slot_order() {
+            let mut lu = live(0);
+            lu.five_hour = window(12.4);
+            lu.seven_day = window(50.0);
+            lu.limits = vec![fable(90.0)];
+            lu.extra_usage = Some(ExtraUsage {
+                is_enabled: false,
+                utilization: Some(3.0),
+                ..Default::default()
+            });
+            let row = CompactAccount::from_account(&account("a", Some(lu.clone())));
+            assert_eq!(row.pcts, [Some(12.4), Some(50.0), Some(90.0), None]);
+            lu.extra_usage.as_mut().unwrap().is_enabled = true;
+            let row = CompactAccount::from_account(&account("a", Some(lu)));
+            assert_eq!(row.pcts[3], Some(3.0));
+        }
+
+        #[test]
+        fn compact_panel_keeps_its_title_and_border() {
+            let mut lu = live(0);
+            lu.seven_day = window(41.0);
+            let pa = account("priv", Some(lu));
+            let mut t = Terminal::new(TestBackend::new(60, 3)).unwrap();
+            t.draw(|f| render_account_stack(f, Rect::new(0, 0, 60, 3), &[&pa], true))
+                .unwrap();
+            let lines = buffer_lines(&t);
+            assert!(lines[0].starts_with("┌Accounts (1 account)"));
+            assert!(lines[1].starts_with("│priv ○"));
+            assert!(lines[1].contains("wk ▰▰▰▰▱▱▱▱▱▱  41%"));
+        }
     }
 
     #[test]
