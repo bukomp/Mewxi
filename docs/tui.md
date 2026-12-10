@@ -48,6 +48,13 @@ Hide the parts of the Overview you don't need:
   line per account) → **hidden** (the sessions table gets the whole
   height) → full. "Full" still drops to compact by itself when the
   terminal is too short for the gauge blocks.
+  A compact line reads `name ● N   5h ▰▰▱▱▱▱▱▱▱▱ 21%   wk …`: a green
+  dot with the active session count (a dim `○` when none is active),
+  then one mini-bar per limit (5h, wk, fb, ex). A limit column shows
+  only when some account has that limit, and the columns line up
+  across accounts. The cache age shows only when the data is old
+  (yellow, red when stale) or `no data` when there is none. On narrow
+  terminals the bars shrink, then go away, then `ex` and `fb` drop.
 - `Space` — fold / unfold the project group of the selected row. A
   folded group shows only its header, marked `▸` instead of `▾`, with
   its `x/y active` count (plus how many sub-agents it holds). The
