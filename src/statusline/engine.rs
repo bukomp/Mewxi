@@ -121,7 +121,7 @@ impl Ctx {
             }
         };
         // Fable on a plan with a 5h window: compact Fable meter after the
-        // reset run (` · week 42%`). Empty otherwise.
+        // reset run (` · Fable 42%`). Empty otherwise.
         reset_segment.push_str(&watch::fable_suffix(live, &meta));
 
         // --- per-session persistence side effects -------------------------

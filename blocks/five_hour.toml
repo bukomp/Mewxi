@@ -8,7 +8,7 @@
 # In a Fable session on such a plan the meter shows the Fable weekly
 # limit instead, e.g. "week 41.5% (live)", with its reset. On plans with
 # a 5h window the 5h meter stays, and {reset_segment} ends with a compact
-# Fable meter, e.g. " · week 42%".
+# Fable meter, e.g. " · Fable 42%".
 id = "five_hour"
 label = "5-hour window"
 when = "five_h_visible"

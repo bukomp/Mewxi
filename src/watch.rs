@@ -7,7 +7,7 @@
 //! - 5h window (live if available, local estimate otherwise) + reset time;
 //!   the weekly window when the plan has no 5h window (Ultra); the
 //!   in a Fable session, a compact Fable weekly meter after the reset
-//!   (`· week 42%`), or the full Fable meter on plans with no 5h window.
+//!   (`· Fable 42%`), or the full Fable meter on plans with no 5h window.
 //! - Active-extra-usage segment (promotes itself to leading position
 //!   and hides the 5h % once the current 5h window is at its cap).
 //! - Per-session context (`ctx N%`) when a transcript is in scope.
@@ -334,14 +334,14 @@ pub(crate) fn fable_from_live(live: Option<&live_usage::LiveUsage>) -> Option<(S
     ))
 }
 
-/// The Fable-scoped limit as a compact trailing meter, e.g. ` · week 42%`
-/// (label + rounded, threshold-coloured percentage; no tag, no reset).
+/// The Fable-scoped limit as a compact trailing meter, e.g. ` · Fable 42%`
+/// (`Fable` label + rounded, threshold-coloured percentage; no tag, no
+/// reset).
 /// `None` when the live data carries no Fable entry.
 pub(crate) fn fable_small_from_live(live: Option<&live_usage::LiveUsage>) -> Option<String> {
     let f = live?.fable_limit()?;
     Some(format!(
-        " \x1b[90m·\x1b[0m \x1b[36m{label}\x1b[0m \x1b[{c}m{p:.0}%\x1b[0m",
-        label = limit_window_label(&f.kind),
+        " \x1b[90m·\x1b[0m \x1b[36mFable\x1b[0m \x1b[{c}m{p:.0}%\x1b[0m",
         c = pct_color(f.percent),
         p = f.percent,
     ))
@@ -880,7 +880,7 @@ mod golden_tests {
         // Full 5h meter + its own reset stay the main part, then the
         // compact Fable weekly meter: no tag, no reset, rounded percent.
         let (seg, reset) = five_h_from_live(Some(&live)).unwrap();
-        let small = " \x1b[90m·\x1b[0m \x1b[36mweek\x1b[0m \x1b[32m42%\x1b[0m";
+        let small = " \x1b[90m·\x1b[0m \x1b[36mFable\x1b[0m \x1b[32m42%\x1b[0m";
         assert_eq!(fable_suffix(Some(&live), &meta), small);
         assert!(
             out.contains(&format!("\x1b[90m|\x1b[0m {seg}{reset}{small}")),
@@ -921,7 +921,7 @@ mod golden_tests {
         );
         assert!(out.contains("\x1b[36mextra\x1b[0m"), "{out:?}");
         assert!(
-            out.ends_with(" \x1b[90m·\x1b[0m \x1b[36mweek\x1b[0m \x1b[31m90%\x1b[0m"),
+            out.ends_with(" \x1b[90m·\x1b[0m \x1b[36mFable\x1b[0m \x1b[31m90%\x1b[0m"),
             "{out:?}"
         );
     }
