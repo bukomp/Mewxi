@@ -6,7 +6,8 @@
 //!
 //! - 5h window (live if available, local estimate otherwise) + reset time;
 //!   the weekly window when the plan has no 5h window (Ultra); the
-//!   Fable-scoped weekly limit when the session runs a Fable model.
+//!   in a Fable session, a compact Fable weekly meter after the reset
+//!   (`· week 42%`), or the full Fable meter on plans with no 5h window.
 //! - Active-extra-usage segment (promotes itself to leading position
 //!   and hides the 5h % once the current 5h window is at its cap).
 //! - Per-session context (`ctx N%`) when a transcript is in scope.
@@ -174,7 +175,7 @@ pub(crate) fn render_status_legacy(
             .and_then(|e| e.used_credits)
             .is_some_and(|c| c > 0.0);
 
-    let (five_h_segment, reset_segment) = if billing_extra {
+    let (five_h_segment, mut reset_segment) = if billing_extra {
         (String::new(), five_h_reset_from_live(live))
     } else {
         match limit_from_live(live, &meta) {
@@ -182,6 +183,7 @@ pub(crate) fn render_status_legacy(
             None => local_five_h_segment(agg),
         }
     };
+    reset_segment.push_str(&fable_suffix(live, &meta));
 
     let extra_segment = if billing_extra {
         live.and_then(|l| l.extra_usage.as_ref())
@@ -306,28 +308,69 @@ pub(crate) fn is_fable_session(meta: &SessionMeta<'_>) -> bool {
         .any(|s| s.to_ascii_lowercase().contains("fable"))
 }
 
-/// The Fable-scoped weekly limit as a `(meter, reset)` pair, styled like
-/// [`five_h_from_live`] but labelled `fable`. `None` when the live data
-/// carries no Fable entry.
+/// Window label for a scoped limit's `kind`, matching the plan meters'
+/// labels: `5h` for five-hour kinds, `week` otherwise (`weekly_scoped`,
+/// the only kind the endpoint sends for Fable today).
+fn limit_window_label(kind: &str) -> &'static str {
+    let k = kind.to_ascii_lowercase();
+    if k.starts_with("five_hour") || k.starts_with("5h") {
+        "5h"
+    } else {
+        "week"
+    }
+}
+
+/// The Fable-scoped limit as a full `(meter, reset)` pair, styled like
+/// [`five_h_from_live`] and labelled by its window, e.g. `week 41.5%
+/// (live)`. `None` when the live data carries no Fable entry.
 pub(crate) fn fable_from_live(live: Option<&live_usage::LiveUsage>) -> Option<(String, String)> {
     let l = live?;
     let f = l.fable_limit()?;
-    Some(live_meter(l, "fable", f.percent, f.resets_at))
+    Some(live_meter(
+        l,
+        limit_window_label(&f.kind),
+        f.percent,
+        f.resets_at,
+    ))
 }
 
-/// The live limit meter for this session: the Fable-scoped limit when the
-/// session runs a Fable model and the data has one, otherwise the plan's
-/// primary window ([`five_h_from_live`]).
+/// The Fable-scoped limit as a compact trailing meter, e.g. ` · week 42%`
+/// (label + rounded, threshold-coloured percentage; no tag, no reset).
+/// `None` when the live data carries no Fable entry.
+pub(crate) fn fable_small_from_live(live: Option<&live_usage::LiveUsage>) -> Option<String> {
+    let f = live?.fable_limit()?;
+    Some(format!(
+        " \x1b[90m·\x1b[0m \x1b[36m{label}\x1b[0m \x1b[{c}m{p:.0}%\x1b[0m",
+        label = limit_window_label(&f.kind),
+        c = pct_color(f.percent),
+        p = f.percent,
+    ))
+}
+
+/// The live limit meter for this session. A Fable session on a plan with
+/// no 5h window (Ultra-style) shows the Fable-scoped limit as the full
+/// meter when the data has one; everything else gets the plan's primary
+/// window ([`five_h_from_live`]).
 pub(crate) fn limit_from_live(
     live: Option<&live_usage::LiveUsage>,
     meta: &SessionMeta<'_>,
 ) -> Option<(String, String)> {
-    if is_fable_session(meta) {
+    if is_fable_session(meta) && live.is_some_and(|l| l.has_no_five_hour_window()) {
         if let Some(seg) = fable_from_live(live) {
             return Some(seg);
         }
     }
     five_h_from_live(live)
+}
+
+/// Compact Fable meter appended after the reset run, for a Fable session
+/// on a plan that has a 5h window (lower tiers): the full 5h meter stays
+/// the main part and the Fable limit rides along small. Empty otherwise.
+pub(crate) fn fable_suffix(live: Option<&live_usage::LiveUsage>, meta: &SessionMeta<'_>) -> String {
+    if !is_fable_session(meta) || !live.is_some_and(|l| l.five_hour.is_some()) {
+        return String::new();
+    }
+    fable_small_from_live(live).unwrap_or_default()
 }
 
 /// Shared `label N.N% (live|stale Nm)` meter + reset run for live data.
@@ -819,7 +862,7 @@ mod golden_tests {
     }
 
     #[test]
-    fn fable_session_with_fable_entry_shows_fable_limit() {
+    fn fable_session_on_lower_tier_keeps_5h_and_adds_small_fable() {
         let (_tmp, account) = account();
         let agg = stats::Aggregate::default();
         let mut live = live_5h(12.34);
@@ -834,16 +877,96 @@ mod golden_tests {
             &agg,
             Some(&live),
         );
+        // Full 5h meter + its own reset stay the main part, then the
+        // compact Fable weekly meter: no tag, no reset, rounded percent.
+        let (seg, reset) = five_h_from_live(Some(&live)).unwrap();
+        let small = " \x1b[90m·\x1b[0m \x1b[36mweek\x1b[0m \x1b[32m42%\x1b[0m";
+        assert_eq!(fable_suffix(Some(&live), &meta), small);
         assert!(
-            out.contains("\x1b[36mfable\x1b[0m \x1b[32m41.5%\x1b[0m \x1b[90m(live)"),
+            out.contains(&format!("\x1b[90m|\x1b[0m {seg}{reset}{small}")),
             "{out:?}"
         );
-        // Weekly-scale reset from the Fable entry, not the 5h window's.
+        assert!(out.contains("\x1b[36m5h\x1b[0m \x1b[32m12.3%"), "{out:?}");
+        assert!(!out.contains("41.5%") && !out.contains("(3d"), "{out:?}");
+        assert!(!out.contains("fable\x1b"), "{out:?}");
+    }
+
+    #[test]
+    fn fable_session_on_lower_tier_while_billing_extra_keeps_small_fable() {
+        let (_tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let mut live = live_with(
+            Some(WindowUsage {
+                utilization: 100.0,
+                resets_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            }),
+            Some(ExtraUsage {
+                is_enabled: true,
+                monthly_limit: Some(1000.0),
+                used_credits: Some(420.0),
+                utilization: Some(42.0),
+                currency: Some("USD".into()),
+            }),
+        );
+        live.limits = vec![fable_entry(90.0)];
+        let meta = fable_meta();
+        assert_identical(&account, false, None, meta, &agg, Some(&live));
+        let out = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            meta,
+            &agg,
+            Some(&live),
+        );
+        assert!(out.contains("\x1b[36mextra\x1b[0m"), "{out:?}");
+        assert!(
+            out.ends_with(" \x1b[90m·\x1b[0m \x1b[36mweek\x1b[0m \x1b[31m90%\x1b[0m"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn fable_session_on_ultra_plan_shows_week_only() {
+        // Ultra-style: `five_hour: null`, only `seven_day` + the Fable entry.
+        let (_tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let mut live = live_with(None, None);
+        live.seven_day = Some(WindowUsage {
+            utilization: 3.0,
+            resets_at: Some(Utc::now() + ChronoDuration::hours(5 * 24 + 2)),
+        });
+        live.limits = vec![fable_entry(41.5)];
+        let meta = fable_meta();
+        assert_identical(&account, false, None, meta, &agg, Some(&live));
+        let out = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            meta,
+            &agg,
+            Some(&live),
+        );
+        assert!(
+            out.contains(
+                "\x1b[90m|\x1b[0m \x1b[36mweek\x1b[0m \x1b[32m41.5%\x1b[0m \x1b[90m(live)"
+            ),
+            "{out:?}"
+        );
+        assert!(!out.contains("5h\x1b") && !out.contains("3.0%"), "{out:?}");
+        // No compact suffix on Ultra-style plans.
+        assert!(!out.contains("\x1b[90m·"), "{out:?}");
+        assert_eq!(fable_suffix(Some(&live), &meta), "");
         assert!(
             out.contains("(3d 4h)") || out.contains("(3d 5h)"),
             "{out:?}"
         );
-        assert!(!out.contains("12.3%") && !out.contains("5h\x1b"), "{out:?}");
+    }
+
+    #[test]
+    fn limit_window_label_from_kind() {
+        assert_eq!(limit_window_label("weekly_scoped"), "week");
+        assert_eq!(limit_window_label("five_hour_scoped"), "5h");
     }
 
     #[test]
@@ -867,6 +990,8 @@ mod golden_tests {
         // Same as the meter part of the plain 5h line.
         let (seg, reset) = five_h_from_live(Some(&live)).unwrap();
         assert!(fable.contains(&format!("{seg}{reset}")), "{fable:?}");
+        // No compact Fable meter without a Fable entry.
+        assert!(!fable.contains("\x1b[90m·"), "{fable:?}");
     }
 
     #[test]
@@ -900,6 +1025,7 @@ mod golden_tests {
         );
         assert_eq!(with_entry, without_entry);
         assert!(!with_entry.contains("fable\x1b"), "{with_entry:?}");
+        assert_eq!(fable_suffix(Some(&live), &meta), "");
         // The watcher path (no model metadata) is unchanged too.
         let (seg, _) = limit_from_live(Some(&live), &SessionMeta::default()).unwrap();
         assert_eq!(Some(seg), five_h_from_live(Some(&live)).map(|(s, _)| s));
