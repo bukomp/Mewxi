@@ -8,15 +8,16 @@ expects — see [Updating](#updating) for the trade-off.
 
 ## Prebuilt binaries
 
-Every tagged release ships binaries for macOS (arm64 / x86_64),
+Every tagged release ships binaries for macOS (arm64),
 Linux (arm64 / x86_64), and Windows (x86_64), plus a `SHA256SUMS` file:
 <https://github.com/bukomp/Mewxi/releases>
 
 The repo is private, so the easiest download is the `gh` CLI:
 
 ```bash
-# pick your target: aarch64-apple-darwin, x86_64-apple-darwin,
-#                   aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu
+# pick your target: aarch64-apple-darwin, aarch64-unknown-linux-gnu,
+#                   x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
+# (no Intel macOS binary: build it with `cargo install` instead)
 gh release download --repo bukomp/Mewxi --pattern '*aarch64-apple-darwin*'
 tar -xzf mewxi-v*-aarch64-apple-darwin.tar.gz
 install -m 755 mewxi ~/.cargo/bin/   # or any dir on your PATH
