@@ -5,7 +5,8 @@
 //! active transcript. It composes up to three segments:
 //!
 //! - 5h window (live if available, local estimate otherwise) + reset time;
-//!   the weekly window when the plan has no 5h window (Ultra).
+//!   the weekly window when the plan has no 5h window (Ultra); the
+//!   Fable-scoped weekly limit when the session runs a Fable model.
 //! - Active-extra-usage segment (promotes itself to leading position
 //!   and hides the 5h % once the current 5h window is at its cap).
 //! - Per-session context (`ctx N%`) when a transcript is in scope.
@@ -176,7 +177,7 @@ pub(crate) fn render_status_legacy(
     let (five_h_segment, reset_segment) = if billing_extra {
         (String::new(), five_h_reset_from_live(live))
     } else {
-        match five_h_from_live(live) {
+        match limit_from_live(live, &meta) {
             Some((seg, reset)) => (seg, reset),
             None => local_five_h_segment(agg),
         }
@@ -293,7 +294,49 @@ pub(crate) fn pct_color(pct: f64) -> &'static str {
 pub(crate) fn five_h_from_live(live: Option<&live_usage::LiveUsage>) -> Option<(String, String)> {
     let l = live?;
     let (label, w) = l.primary_window()?;
-    let pct = w.utilization;
+    Some(live_meter(l, label, w.utilization, w.resets_at))
+}
+
+/// True when the session's model (`model.id` or `model.display_name`
+/// from the statusLine payload) is a Fable model, case-insensitive.
+pub(crate) fn is_fable_session(meta: &SessionMeta<'_>) -> bool {
+    [meta.model_alias, meta.model_display]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_ascii_lowercase().contains("fable"))
+}
+
+/// The Fable-scoped weekly limit as a `(meter, reset)` pair, styled like
+/// [`five_h_from_live`] but labelled `fable`. `None` when the live data
+/// carries no Fable entry.
+pub(crate) fn fable_from_live(live: Option<&live_usage::LiveUsage>) -> Option<(String, String)> {
+    let l = live?;
+    let f = l.fable_limit()?;
+    Some(live_meter(l, "fable", f.percent, f.resets_at))
+}
+
+/// The live limit meter for this session: the Fable-scoped limit when the
+/// session runs a Fable model and the data has one, otherwise the plan's
+/// primary window ([`five_h_from_live`]).
+pub(crate) fn limit_from_live(
+    live: Option<&live_usage::LiveUsage>,
+    meta: &SessionMeta<'_>,
+) -> Option<(String, String)> {
+    if is_fable_session(meta) {
+        if let Some(seg) = fable_from_live(live) {
+            return Some(seg);
+        }
+    }
+    five_h_from_live(live)
+}
+
+/// Shared `label N.N% (live|stale Nm)` meter + reset run for live data.
+fn live_meter(
+    l: &live_usage::LiveUsage,
+    label: &str,
+    pct: f64,
+    resets_at: Option<DateTime<Utc>>,
+) -> (String, String) {
     let color = pct_color(pct);
     let tag = if l.is_stale() {
         format!(" \x1b[90m(stale {}m)\x1b[0m", l.age_seconds() / 60)
@@ -306,7 +349,7 @@ pub(crate) fn five_h_from_live(live: Option<&live_usage::LiveUsage>) -> Option<(
         p = pct,
         tag = tag,
     );
-    Some((seg, format_reset(w.resets_at)))
+    (seg, format_reset(resets_at))
 }
 
 pub(crate) fn five_h_reset_from_live(live: Option<&live_usage::LiveUsage>) -> String {
@@ -636,12 +679,27 @@ mod golden_tests {
             utilization: 3.0,
             resets_at: Some(Utc::now() + ChronoDuration::hours(5 * 24 + 2)),
         });
-        assert_identical(&account, false, None, SessionMeta::default(), &agg, Some(&live));
+        assert_identical(
+            &account,
+            false,
+            None,
+            SessionMeta::default(),
+            &agg,
+            Some(&live),
+        );
         let out = crate::statusline::compose_default_from_data(
-            &account, false, None, SessionMeta::default(), &agg, Some(&live),
+            &account,
+            false,
+            None,
+            SessionMeta::default(),
+            &agg,
+            Some(&live),
         );
         assert!(out.contains("week\x1b[0m \x1b[32m3.0%"), "{out:?}");
-        assert!(out.contains("(5d 1h)") || out.contains("(5d 2h)"), "{out:?}");
+        assert!(
+            out.contains("(5d 1h)") || out.contains("(5d 2h)"),
+            "{out:?}"
+        );
         assert!(!out.contains("5h") && !out.contains("(est)"), "{out:?}");
     }
 
@@ -706,5 +764,144 @@ mod golden_tests {
             &agg,
             Some(&live),
         );
+    }
+
+    fn fable_entry(pct: f64) -> crate::live_usage::LimitEntry {
+        use crate::live_usage::{LimitEntry, LimitModel, LimitScope};
+        LimitEntry {
+            kind: "weekly_scoped".into(),
+            percent: pct,
+            resets_at: Some(Utc::now() + ChronoDuration::hours(3 * 24 + 5)),
+            is_active: true,
+            scope: Some(LimitScope {
+                model: Some(LimitModel {
+                    display_name: Some("Fable".into()),
+                }),
+            }),
+        }
+    }
+
+    fn live_5h(pct: f64) -> LiveUsage {
+        live_with(
+            Some(WindowUsage {
+                utilization: pct,
+                resets_at: Some(Utc::now() + ChronoDuration::minutes(90)),
+            }),
+            None,
+        )
+    }
+
+    fn fable_meta() -> SessionMeta<'static> {
+        SessionMeta {
+            model_alias: Some("claude-fable-5-2"),
+            model_display: Some("Fable 5.2"),
+            ..SessionMeta::default()
+        }
+    }
+
+    #[test]
+    fn fable_session_detected_by_id_or_display_name() {
+        assert!(is_fable_session(&fable_meta()));
+        assert!(is_fable_session(&SessionMeta {
+            model_alias: Some("claude-FABLE-5"),
+            ..SessionMeta::default()
+        }));
+        assert!(is_fable_session(&SessionMeta {
+            model_display: Some("Fable"),
+            ..SessionMeta::default()
+        }));
+        assert!(!is_fable_session(&SessionMeta {
+            model_alias: Some("claude-opus-4-8[1m]"),
+            model_display: Some("Opus 4.8 (1M context)"),
+            ..SessionMeta::default()
+        }));
+        assert!(!is_fable_session(&SessionMeta::default()));
+    }
+
+    #[test]
+    fn fable_session_with_fable_entry_shows_fable_limit() {
+        let (_tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let mut live = live_5h(12.34);
+        live.limits = vec![fable_entry(41.5)];
+        let meta = fable_meta();
+        assert_identical(&account, false, None, meta, &agg, Some(&live));
+        let out = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            meta,
+            &agg,
+            Some(&live),
+        );
+        assert!(
+            out.contains("\x1b[36mfable\x1b[0m \x1b[32m41.5%\x1b[0m \x1b[90m(live)"),
+            "{out:?}"
+        );
+        // Weekly-scale reset from the Fable entry, not the 5h window's.
+        assert!(
+            out.contains("(3d 4h)") || out.contains("(3d 5h)"),
+            "{out:?}"
+        );
+        assert!(!out.contains("12.3%") && !out.contains("5h\x1b"), "{out:?}");
+    }
+
+    #[test]
+    fn fable_session_without_fable_entry_falls_back() {
+        let (_tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let live = live_5h(12.34);
+        let fable = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            fable_meta(),
+            &agg,
+            Some(&live),
+        );
+        assert!(!fable.contains("fable\x1b"), "{fable:?}");
+        assert!(
+            fable.contains("\x1b[36m5h\x1b[0m \x1b[32m12.3%"),
+            "{fable:?}"
+        );
+        // Same as the meter part of the plain 5h line.
+        let (seg, reset) = five_h_from_live(Some(&live)).unwrap();
+        assert!(fable.contains(&format!("{seg}{reset}")), "{fable:?}");
+    }
+
+    #[test]
+    fn non_fable_session_ignores_fable_entry() {
+        let (_tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let mut live = live_5h(12.34);
+        live.limits = vec![fable_entry(41.5)];
+        let meta = SessionMeta {
+            model_alias: Some("claude-opus-4-8"),
+            model_display: Some("Opus 4.8"),
+            ..SessionMeta::default()
+        };
+        assert_identical(&account, false, None, meta, &agg, Some(&live));
+        let with_entry = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            meta,
+            &agg,
+            Some(&live),
+        );
+        live.limits.clear();
+        let without_entry = crate::statusline::compose_default_from_data(
+            &account,
+            false,
+            None,
+            meta,
+            &agg,
+            Some(&live),
+        );
+        assert_eq!(with_entry, without_entry);
+        assert!(!with_entry.contains("fable\x1b"), "{with_entry:?}");
+        // The watcher path (no model metadata) is unchanged too.
+        let (seg, _) = limit_from_live(Some(&live), &SessionMeta::default()).unwrap();
+        assert_eq!(Some(seg), five_h_from_live(Some(&live)).map(|(s, _)| s));
     }
 }

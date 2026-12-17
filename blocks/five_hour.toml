@@ -5,6 +5,8 @@
 # usage is being billed (the `extra` block leads instead). On plans with
 # no 5h window (Ultra) the live meter shows the weekly window instead,
 # e.g. "week 3.0% (live)", and {reset_segment} shows the weekly reset.
+# In a Fable session the meter shows the Fable weekly limit instead, e.g.
+# "fable 41.5% (live)", with its reset, when the usage data has one.
 id = "five_hour"
 label = "5-hour window"
 when = "five_h_visible"

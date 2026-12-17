@@ -113,7 +113,9 @@ impl Ctx {
         let (five_h_segment, reset_segment) = if billing_extra {
             (String::new(), watch::five_h_reset_from_live(live))
         } else {
-            match watch::five_h_from_live(live) {
+            // A Fable session shows its Fable-scoped limit instead of the
+            // plan window when the live data has one.
+            match watch::limit_from_live(live, &meta) {
                 Some((seg, reset)) => (seg, reset),
                 None => watch::local_five_h_segment(agg),
             }
