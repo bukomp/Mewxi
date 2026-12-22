@@ -1114,9 +1114,10 @@ fn render_meta_panel(f: &mut Frame, area: Rect, s: &SessionRef) {
             } else {
                 Color::Green
             };
+            let mark = if s.context_estimated { "~" } else { "" };
             Span::styled(
                 format!(
-                    "{pct:>5.1}%  ({}/{})",
+                    "{pct:>5.1}%  ({mark}{}/{})",
                     fmt_tokens_compact(cur),
                     fmt_tokens_compact(cap)
                 ),

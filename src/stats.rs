@@ -865,21 +865,27 @@ pub fn load_and_aggregate_for(account: &Account) -> Result<Aggregate> {
 
 pub struct SessionContext {
     pub current: u64,
+    /// True when `current` is the size Claude Code recorded for a
+    /// compaction rather than real usage from a reply. It leaves out the
+    /// system prompt and tools, so it reads low; shown with a `~`.
+    pub estimated: bool,
     pub max_observed: u64,
     pub model: String,
 }
 
-/// `(ctx_tokens, model)` for a non-sidechain assistant message whose
-/// context size is nonzero, or `None` if the line doesn't qualify
-/// (wrong type, sidechain, missing usage, or ctx == 0). Mirrors
-/// [`parse_record_line`]'s shape — one implementation shared by the
-/// full-file scan and the incremental tail scan in
-/// [`current_context_from_transcript`].
-fn ctx_from_line(line: &str) -> Option<(u64, String)> {
+/// What one transcript line says about the main agent's context.
+enum CtxEvent {
+    /// An assistant message with nonzero usage: the real context size.
+    Usage { tokens: u64, model: String },
+    /// A compaction. `Some` carries the recorded post-compaction size;
+    /// `None` means the old size is void but no new one is known.
+    Compacted(Option<u64>),
+}
+
+/// The [`CtxEvent`] in a transcript line, or `None` if it has none
+/// (other record type, sidechain, missing usage, or ctx == 0).
+fn ctx_event_from_line(line: &str) -> Option<CtxEvent> {
     let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
-    if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-        return None;
-    }
     // Sub-agents (Task tool, plan-mode helpers) use their own
     // model + context window. Skip them so the cap stays anchored
     // to the main agent — otherwise a one-off Sonnet helper would
@@ -889,6 +895,18 @@ fn ctx_from_line(line: &str) -> Option<(u64, String)> {
         .unwrap_or(false)
     {
         return None;
+    }
+    match v.get("type").and_then(|t| t.as_str())? {
+        "assistant" => {}
+        "system" if v.get("subtype").and_then(|t| t.as_str()) == Some("compact_boundary") => {
+            let post = v
+                .get("compactMetadata")
+                .and_then(|m| m.get("postTokens"))
+                .and_then(|x| x.as_u64())
+                .filter(|n| *n > 0);
+            return Some(CtxEvent::Compacted(post));
+        }
+        _ => return None,
     }
     let msg = v.get("message")?;
     let usage = msg.get("usage")?;
@@ -927,21 +945,65 @@ fn ctx_from_line(line: &str) -> Option<(u64, String)> {
         .and_then(|x| x.as_str())
         .unwrap_or("unknown")
         .to_string();
-    Some((ctx, model))
+    Some(CtxEvent::Usage { tokens: ctx, model })
+}
+
+/// Rolling context state of one transcript, folded line by line. Shared
+/// by the full-file scan and the incremental tail scan in
+/// [`current_context_from_transcript`].
+#[derive(Clone, Default)]
+struct CtxFold {
+    max_observed: u64,
+    /// `(tokens, estimated)`; `None` before the first reply, or after a
+    /// compaction that recorded no size.
+    current: Option<(u64, bool)>,
+    /// Model of the last main-agent reply. Kept apart from `current` so
+    /// it survives a compaction, which names no model.
+    model: Option<String>,
+}
+
+impl CtxFold {
+    fn fold_lines(&mut self, text: &str) {
+        for line in text.lines() {
+            match ctx_event_from_line(line) {
+                Some(CtxEvent::Usage { tokens, model }) => {
+                    self.max_observed = self.max_observed.max(tokens);
+                    self.current = Some((tokens, false));
+                    self.model = Some(model);
+                }
+                // Claude Code writes no assistant record on compaction, so
+                // without this the old size would stay up until the next
+                // reply. `max_observed` stays: it detects the 1M tier.
+                Some(CtxEvent::Compacted(post)) => {
+                    self.current = post.map(|tokens| (tokens, true));
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn session_context(&self) -> Option<SessionContext> {
+        let (current, estimated) = self.current?;
+        Some(SessionContext {
+            current,
+            estimated,
+            max_observed: self.max_observed,
+            model: self.model.clone()?,
+        })
+    }
 }
 
 /// One transcript's cached context-tracking state, mirroring
 /// [`ParsedEntry`]'s offset/guard incremental scheme but tracking the
-/// rolling `(max_observed, current)` fold instead of a record list —
-/// see [`current_context_from_transcript`].
+/// rolling [`CtxFold`] instead of a record list — see
+/// [`current_context_from_transcript`].
 struct CtxEntry {
     mtime: u64,
     size: u64,
     offset: u64,
     guard: Vec<u8>,
     tail_trusted: bool,
-    max_observed: u64,
-    current: Option<(u64, String)>,
+    fold: CtxFold,
 }
 
 /// Process-wide cache for [`current_context_from_transcript`], separate
@@ -954,12 +1016,13 @@ fn ctx_cache() -> &'static Mutex<HashMap<PathBuf, CtxEntry>> {
 
 /// Parse a transcript and return:
 ///  - current context size (last non-sidechain assistant message's
-///    input + cache tokens)
+///    input + cache tokens, or the recorded post-compaction size when a
+///    compaction came after it)
 ///  - max context size ever observed in this session (to detect 1M tier)
 ///  - model id of the most recent non-sidechain assistant message
 ///
 /// Incremental like [`parse_file_cached`]: an append only re-folds the
-/// newly-completed lines into the cached `(max_observed, current)` state;
+/// newly-completed lines into the cached [`CtxFold`];
 /// a guard mismatch (rewrite/truncation) forces a full reparse.
 pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
     let meta = fs::metadata(path).ok()?;
@@ -970,12 +1033,7 @@ pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
     if let Ok(g) = ctx_cache().lock() {
         if let Some(e) = g.get(&key) {
             if e.mtime == mtime && e.size == size {
-                let (cur, model) = e.current.clone()?;
-                return Some(SessionContext {
-                    current: cur,
-                    max_observed: e.max_observed,
-                    model,
-                });
+                return e.fold.session_context();
             }
         }
     }
@@ -985,7 +1043,7 @@ pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
         g.and_then(|g| {
             g.get(&key).and_then(|e| {
                 if size > e.size && e.tail_trusted {
-                    Some((e.offset, e.guard.clone(), e.max_observed, e.current.clone()))
+                    Some((e.offset, e.guard.clone(), e.fold.clone()))
                 } else {
                     None
                 }
@@ -993,19 +1051,15 @@ pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
         })
     };
 
-    if let Some((offset, guard, mut max_observed, mut current)) = grown_trusted {
+    if let Some((offset, guard, mut fold)) = grown_trusted {
         if let Ok(TailRead::Append {
             text,
             new_offset,
             new_guard,
         }) = read_tail(path, offset, &guard)
         {
-            for line in text.lines() {
-                if let Some((ctx, model)) = ctx_from_line(line) {
-                    max_observed = max_observed.max(ctx);
-                    current = Some((ctx, model));
-                }
-            }
+            fold.fold_lines(&text);
+            let result = fold.session_context();
             if let Ok(mut g) = ctx_cache().lock() {
                 g.insert(
                     key,
@@ -1015,30 +1069,19 @@ pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
                         offset: new_offset,
                         guard: new_guard,
                         tail_trusted: true,
-                        max_observed,
-                        current: current.clone(),
+                        fold,
                     },
                 );
             }
-            let (cur, model) = current?;
-            return Some(SessionContext {
-                current: cur,
-                max_observed,
-                model,
-            });
+            return result;
         }
         // Guard mismatch or I/O error — fall through to full reparse.
     }
 
     let content = std::fs::read_to_string(path).ok()?;
-    let mut max_observed: u64 = 0;
-    let mut current: Option<(u64, String)> = None;
-    for line in content.lines() {
-        if let Some((ctx, model)) = ctx_from_line(line) {
-            max_observed = max_observed.max(ctx);
-            current = Some((ctx, model));
-        }
-    }
+    let mut fold = CtxFold::default();
+    fold.fold_lines(&content);
+    let result = fold.session_context();
     let (offset, guard) = offset_and_guard_for(&content);
     if let Ok(mut g) = ctx_cache().lock() {
         g.insert(
@@ -1049,17 +1092,11 @@ pub fn current_context_from_transcript(path: &Path) -> Option<SessionContext> {
                 offset,
                 guard,
                 tail_trusted: true,
-                max_observed,
-                current: current.clone(),
+                fold,
             },
         );
     }
-    let (cur, model) = current?;
-    Some(SessionContext {
-        current: cur,
-        max_observed,
-        model,
-    })
+    result
 }
 
 /// Read `"model"` from an account's settings and return true if it
@@ -1743,5 +1780,136 @@ mod incremental_tests {
         // the sidechain lines never influence either field.
         assert_eq!(ctx2.model, "claude-opus-4-5");
         assert_eq!(ctx2.current, 3000 + 500 + 10);
+    }
+
+    fn boundary_line(metadata: &str, sidechain: bool) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"compact_boundary","isSidechain":{sidechain},"timestamp":"2026-07-21T09:20:00Z","compactMetadata":{metadata}}}"#
+        )
+    }
+
+    fn reply_line(id: &str, input: u64) -> String {
+        assistant_line(
+            id,
+            "s1",
+            "2026-07-21T09:00:00Z",
+            "claude-opus-4-5",
+            input,
+            0,
+            false,
+        )
+    }
+
+    const COMPACTED: &str = r#"{"trigger":"manual","preTokens":354051,"postTokens":52061}"#;
+
+    #[test]
+    fn context_after_compaction_is_the_recorded_estimate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("compact_full.jsonl");
+        let summary = r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"summary"}}"#;
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{summary}\n",
+                reply_line("m0", 354_000),
+                boundary_line(COMPACTED, false)
+            ),
+        )
+        .unwrap();
+
+        let ctx = current_context_from_transcript(&path).unwrap();
+        assert_eq!(ctx.current, 52_061);
+        assert!(ctx.estimated);
+        assert_eq!(ctx.model, "claude-opus-4-5");
+        // The 1M-tier signal must survive the drop.
+        assert_eq!(ctx.max_observed, 354_010);
+    }
+
+    #[test]
+    fn context_compaction_appended_after_cached_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("compact_tail.jsonl");
+        let append = |line: String| {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+        fs::write(&path, reply_line("m0", 354_000) + "\n").unwrap();
+        let before = current_context_from_transcript(&path).unwrap();
+        assert_eq!((before.current, before.estimated), (354_010, false));
+
+        append(boundary_line(COMPACTED, false));
+        let after = current_context_from_transcript(&path).unwrap();
+        assert_eq!((after.current, after.estimated), (52_061, true));
+        assert_eq!(after.max_observed, 354_010);
+        assert_eq!(after.model, "claude-opus-4-5");
+
+        // A reply without usage says nothing about the size.
+        append(r#"{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0}}}"#.into());
+        let same = current_context_from_transcript(&path).unwrap();
+        assert_eq!((same.current, same.estimated), (52_061, true));
+
+        // The next real reply replaces the estimate.
+        append(reply_line("m1", 94_000));
+        let reply = current_context_from_transcript(&path).unwrap();
+        assert_eq!((reply.current, reply.estimated), (94_010, false));
+        assert_eq!(reply.max_observed, 354_010);
+    }
+
+    #[test]
+    fn context_compaction_without_size_hides_ctx_until_next_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, metadata) in ["{}", r#"{"postTokens":0}"#, "null"].iter().enumerate() {
+            let path = tmp.path().join(format!("compact_nosize{i}.jsonl"));
+            fs::write(&path, reply_line("m0", 354_000) + "\n").unwrap();
+            assert!(current_context_from_transcript(&path).is_some());
+
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{}", boundary_line(metadata, false)).unwrap();
+            assert!(current_context_from_transcript(&path).is_none(), "{metadata}");
+            // Same answer from the unchanged-file cache hit.
+            assert!(current_context_from_transcript(&path).is_none(), "{metadata}");
+
+            // A later sized compaction still knows the model.
+            writeln!(f, "{}", boundary_line(COMPACTED, false)).unwrap();
+            let sized = current_context_from_transcript(&path).unwrap();
+            assert_eq!((sized.current, sized.estimated), (52_061, true));
+            assert_eq!(sized.model, "claude-opus-4-5");
+
+            writeln!(f, "{}", reply_line("m1", 94_000)).unwrap();
+            let reply = current_context_from_transcript(&path).unwrap();
+            assert_eq!((reply.current, reply.estimated), (94_010, false));
+            assert_eq!(reply.max_observed, 354_010);
+        }
+    }
+
+    #[test]
+    fn context_compaction_before_any_reply_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("compact_first.jsonl");
+        fs::write(&path, boundary_line(COMPACTED, false) + "\n").unwrap();
+        assert!(current_context_from_transcript(&path).is_none());
+    }
+
+    #[test]
+    fn context_ignores_boundary_lookalikes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("compact_fake.jsonl");
+        // The record quoted as text inside a user message, and a
+        // sub-agent's own compaction.
+        let quoted = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": boundary_line(COMPACTED, false)},
+        });
+        fs::write(
+            &path,
+            format!(
+                "{}\n{quoted}\n{}\n",
+                reply_line("m0", 354_000),
+                boundary_line(COMPACTED, true)
+            ),
+        )
+        .unwrap();
+        let ctx = current_context_from_transcript(&path).unwrap();
+        assert_eq!((ctx.current, ctx.estimated), (354_010, false));
     }
 }

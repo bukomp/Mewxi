@@ -156,7 +156,7 @@ impl Ctx {
                 let color = watch::pct_color(pct);
                 (
                     format!("\x1b[{c}m{p:.0}%\x1b[0m", c = color, p = pct),
-                    watch::fmt_tokens_compact(sc.current),
+                    watch::fmt_ctx_tokens(&sc),
                     watch::fmt_tokens_compact(cap),
                 )
             });

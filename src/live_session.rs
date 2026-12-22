@@ -678,6 +678,8 @@ pub struct LiveSession {
     pub session_tokens: UsageTotals,
     pub current_context: Option<u64>,
     pub context_cap: Option<u64>,
+    /// See [`SessionContext::estimated`].
+    pub context_estimated: bool,
     pub state: SessionState,
     /// One-word summary of what Claude is doing right now. `Waiting`
     /// when the marker is idle; otherwise derived from the tail of the
@@ -904,10 +906,11 @@ pub fn scan(account: &Account, alive: &HashSet<u32>, previous: &[LiveSession]) -
                 })
                 .unwrap_or_else(Utc::now);
         }
-        let (current_context, context_cap) = if transcript_exists {
+        let (current_context, context_cap, context_estimated) = if transcript_exists {
             match stats::current_context_from_transcript(&transcript) {
                 Some(SessionContext {
                     current,
+                    estimated,
                     max_observed,
                     model: m,
                 }) => {
@@ -918,12 +921,12 @@ pub fn scan(account: &Account, alive: &HashSet<u32>, previous: &[LiveSession]) -
                         account,
                         Some(&marker.session_id),
                     );
-                    (Some(current), Some(cap))
+                    (Some(current), Some(cap), estimated)
                 }
-                None => (None, None),
+                None => (None, None, false),
             }
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         let state = if marker.status == "busy" {
@@ -1051,6 +1054,7 @@ pub fn scan(account: &Account, alive: &HashSet<u32>, previous: &[LiveSession]) -
             session_tokens: totals,
             current_context,
             context_cap,
+            context_estimated,
             state,
             activity,
             bridge_session_id: marker.bridge_session_id.clone(),

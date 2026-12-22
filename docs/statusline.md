@@ -98,7 +98,7 @@ template = " <grey>|</grey> <cyan>ctx</cyan> {ctx_pct} ({ctx_cur}/{ctx_cap})"
 | `{think}` | ` · think:LVL` when extended thinking is on, else empty |
 | `{five_h_segment}` | the whole 5h meter (label + % + live/stale/est tag); on plans with no 5h window (Ultra) it shows the weekly window instead, labelled `week`. In a Fable session on such a plan it shows the Fable weekly limit instead (e.g. `week 41.5% (live)`) when the usage data has one |
 | `{reset_segment}` | the whole ` → reset HH:MM (Nm)` run (the Fable limit's reset when the meter shows it). In a Fable session on a plan with a 5h window, a compact Fable weekly meter follows the reset, e.g. ` · Fable 42%` |
-| `{ctx_pct}` `{ctx_cur}` `{ctx_cap}` | context %, used tokens, cap |
+| `{ctx_pct}` `{ctx_cur}` `{ctx_cap}` | context %, used tokens, cap. Right after a compaction the used count has a `~` (e.g. `~52k`): it is Claude Code's own estimate, without the system prompt and tools, so it reads low until the next reply gives the real size |
 | `{extra_pct}` `{extra_amounts}` | extra-usage % and `($used/$limit)` |
 | `{update_segment}` `{hint_segment}` | the update / setup-incomplete nudges |
 | `{git_dirty}` | uncommitted-file count for the session's repo (staged + unstaged + untracked), as a plain number |

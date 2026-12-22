@@ -992,7 +992,8 @@ fn read_subagent(path: &Path) -> Option<SubDetail> {
     // Context tracking mirrors `stats::current_context_from_transcript`:
     // the newest record's input + cache tokens is what currently fills
     // the window; the max ever observed reveals the 1M tier. Records
-    // are in file (append) order, so the last non-zero one wins.
+    // are in file (append) order, so the last non-zero one wins. Unlike
+    // there, a compaction only shows once the next reply lands.
     let mut current_context: Option<u64> = None;
     let mut max_context: u64 = 0;
     for r in &records {

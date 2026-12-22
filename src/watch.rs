@@ -59,6 +59,13 @@ pub(crate) fn fmt_tokens_compact(n: u64) -> String {
     }
 }
 
+/// Current-context token count; `~` marks a post-compaction estimate (see
+/// [`stats::SessionContext::estimated`]).
+pub(crate) fn fmt_ctx_tokens(sc: &stats::SessionContext) -> String {
+    let mark = if sc.estimated { "~" } else { "" };
+    format!("{mark}{}", fmt_tokens_compact(sc.current))
+}
+
 /// Compact a model's `display_name` for the statusline. Claude Code now
 /// sends verbose labels like `Opus 4.8 (1M context)`; we shorten the
 /// extended-context parenthetical to a bracketed `[1M]` so the segment
@@ -230,7 +237,7 @@ pub(crate) fn render_status_legacy(
             };
             format!(
                 " \x1b[90m|\x1b[0m \x1b[36mctx\x1b[0m \x1b[{c}m{p:.0}%\x1b[0m ({}/{})",
-                fmt_tokens_compact(sc.current),
+                fmt_ctx_tokens(&sc),
                 fmt_tokens_compact(cap),
                 c = color,
                 p = pct
@@ -786,6 +793,32 @@ mod golden_tests {
         let (_tmp, account) = account();
         let agg = stats::Aggregate::default();
         assert_identical(&account, true, None, SessionMeta::default(), &agg, None);
+    }
+
+    #[test]
+    fn ctx_after_compaction_is_marked_estimated() {
+        let (tmp, account) = account();
+        let agg = stats::Aggregate::default();
+        let reply = r#"{"type":"assistant","message":{"model":"claude-opus-4-5","usage":{"input_tokens":353000}}}"#;
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":52061}}"#;
+        let render = |name: &str, body: String| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let meta = SessionMeta::default();
+            assert_identical(&account, false, Some(&path), meta, &agg, None);
+            crate::statusline::compose_default_from_data(
+                &account,
+                false,
+                Some(&path),
+                meta,
+                &agg,
+                None,
+            )
+        };
+        let before = render("before.jsonl", format!("{reply}\n"));
+        assert!(before.contains("35%\x1b[0m (353k/1.0M)"), "{before:?}");
+        let after = render("after.jsonl", format!("{reply}\n{boundary}\n"));
+        assert!(after.contains("5%\x1b[0m (~52k/1.0M)"), "{after:?}");
     }
 
     #[test]

@@ -272,7 +272,11 @@ pub fn render(
                 cells.push(Cell::from(Span::styled(lbl, Style::default().fg(color))));
             }
             if show_ctx {
-                cells.push(Cell::from(fmt_ctx(s.current_context, s.context_cap)));
+                cells.push(Cell::from(fmt_ctx(
+                    s.current_context,
+                    s.context_cap,
+                    s.context_estimated,
+                )));
             }
             cells.push(Cell::from(fmt_tokens_compact(s.tokens)));
             if show_io {
@@ -561,7 +565,7 @@ fn subagent_row(
     }
     if show_ctx {
         cells.push(Cell::from(Span::styled(
-            fmt_ctx(s.current_context, s.context_cap),
+            fmt_ctx(s.current_context, s.context_cap, s.context_estimated),
             text,
         )));
     }
@@ -620,11 +624,12 @@ fn activity_display(a: &Activity) -> (String, Color) {
     (a.label(), activity_color(a))
 }
 
-fn fmt_ctx(current: Option<u64>, cap: Option<u64>) -> String {
+fn fmt_ctx(current: Option<u64>, cap: Option<u64>, estimated: bool) -> String {
     match (current, cap) {
         (Some(c), Some(cap)) if cap > 0 => {
             let pct = (c as f64 / cap as f64 * 100.0).round() as u32;
-            format!("{pct}%")
+            let mark = if estimated { "~" } else { "" };
+            format!("{mark}{pct}%")
         }
         _ => "—".into(),
     }
@@ -660,9 +665,10 @@ mod tests {
 
     #[test]
     fn fmt_ctx_variants() {
-        assert_eq!(fmt_ctx(Some(50), Some(100)), "50%");
-        assert_eq!(fmt_ctx(None, Some(100)), "—");
-        assert_eq!(fmt_ctx(Some(50), None), "—");
-        assert_eq!(fmt_ctx(Some(50), Some(0)), "—");
+        assert_eq!(fmt_ctx(Some(50), Some(100), false), "50%");
+        assert_eq!(fmt_ctx(None, Some(100), true), "—");
+        assert_eq!(fmt_ctx(Some(50), None, false), "—");
+        assert_eq!(fmt_ctx(Some(50), Some(0), false), "—");
+        assert_eq!(fmt_ctx(Some(50), Some(100), true), "~50%");
     }
 }
